@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"redcyberfox/agent/internal/config"
+	"redcyberfox/agent/internal/governor"
 	"redcyberfox/pkg/events"
 
 	"github.com/fsnotify/fsnotify"
@@ -17,11 +19,34 @@ import (
 )
 
 type Collector struct {
-	cfg     *config.Config
-	watcher *fsnotify.Watcher
-	mu      sync.Mutex
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	cfg           *config.Config
+	watcher       *fsnotify.Watcher
+	mu            sync.Mutex
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	resourceState atomic.Pointer[string]
+	droppedEvents atomic.Uint64
+}
+
+// SetResourceState updates the operating resource state for this collector,
+// allowing dynamic throttling in RESOURCE-SAVER or complete suspension in EMERGENCY.
+func (c *Collector) SetResourceState(state governor.HostResourceState) {
+	s := string(state)
+	c.resourceState.Store(&s)
+}
+
+// GetResourceState returns the current resource state, defaulting to StateNormal.
+func (c *Collector) GetResourceState() governor.HostResourceState {
+	ptr := c.resourceState.Load()
+	if ptr == nil {
+		return governor.StateNormal
+	}
+	return governor.HostResourceState(*ptr)
+}
+
+// DroppedEventsTotal returns the count of non-critical filesystem events dropped due to resource pressure.
+func (c *Collector) DroppedEventsTotal() uint64 {
+	return c.droppedEvents.Load()
 }
 
 func NewCollector(cfg *config.Config) *Collector {
@@ -108,10 +133,22 @@ func (c *Collector) run(ctx context.Context, out chan<- *events.CanonicalEvent) 
 }
 
 func (c *Collector) handleEvent(ctx context.Context, event fsnotify.Event, out chan<- *events.CanonicalEvent) {
+	state := c.GetResourceState()
+	if state == governor.StateEmergency {
+		// In EMERGENCY mode, suspend non-critical filesystem telemetry to protect host stability.
+		c.droppedEvents.Add(1)
+		return
+	}
+
 	action := ""
 	if event.Has(fsnotify.Create) {
 		action = "FILE_CREATE"
 	} else if event.Has(fsnotify.Write) {
+		// In RESOURCE-SAVER mode, throttle high-frequency modification writes.
+		if state == governor.StateResourceSaver {
+			c.droppedEvents.Add(1)
+			return
+		}
 		action = "FILE_MODIFY"
 	} else if event.Has(fsnotify.Remove) {
 		action = "FILE_DELETE"

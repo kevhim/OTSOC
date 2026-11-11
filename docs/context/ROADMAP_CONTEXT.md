@@ -57,6 +57,14 @@
 - Phase 2E.4 completes cross-source regression with a shared production ingestion engine, unified event ID ownership, single 10-second global shutdown drain deadline, SQLite contention resilience, and deterministic error cause preservation.
 
 
+## Phase 4 Dynamic YARA-X Rule Loader & Safe Resource Governor Adaptation (2026-11-11)
+- **Status**: Completed on branch `feature/phase-4-rules-governor-completion`.
+- **Milestone Status**: Phase 4 remains **OPEN**. Do not calibrate governor thresholds or begin Phase 5.
+- **Key Deliverables**:
+  - Manifest-backed YARA-X rule loader (`-rules-dir`, `manifest.json`, SHA-256 integrity, path sandboxing, CGO/non-CGO portability, degraded compilation error isolation, and CLI flag precedence over `agent.json:rules_dir`). Built-in `RealIOCExecRule` permanently preserved.
+  - Safe resource governor adaptation (`AdaptationManager` connecting `governor.Transition` to non-critical collectors: `filesystem` and `inventory` throttled in `RESOURCE-SAVER` and suspended in `EMERGENCY`). Safety-critical collectors (`process`, `network`, `usb`) remain 100% active.
+  - Comprehensive unit test suites added for manifest validation, rule loading, governor adaptation, and collector throttling/recovery.
+
 ## Phase 4 Linux Runtime Verification & Harness Qualification Checkpoint (2026-11-10)
 - **Status**: Completed on branch `fix/correctness-remediation-checkpoint`.
 - **Milestone Status**: Phase 4 remains **OPEN**. Do not calibrate governor thresholds or begin Phase 5.

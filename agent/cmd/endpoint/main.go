@@ -37,6 +37,7 @@ const (
 func main() {
 	configPath := flag.String("config", "agent.json", "path to config file")
 	identityPath := flag.String("identity", "identity.json", "path to identity file")
+	rulesDirFlag := flag.String("rules-dir", "", "path to dynamic YARA-X rules directory containing manifest.json")
 	measureReport := flag.String("measure-report", "", "path to machine-readable measurement report JSON (empty disables report writing)")
 	measureProfile := flag.String("measure-profile", "", "description of hardware or workload profile for report manifest")
 	measureDuration := flag.Duration("measure-duration", 0, "run bounded resource measurement for duration, then exit (0 disables measurement mode)")
@@ -114,10 +115,28 @@ func main() {
 	// 5. Instrumented Event Queue & Detection Core
 	eventQ := eventqueue.New(200)
 
-	// Phase 3 Detection Core (Active Deterministic Rules)
+	// Phase 3 & 4 Detection Core (Active Deterministic Rules + Optional Dynamic YARA-X Rules)
 	activeRules := []detection.Rule{
 		&detection.RealIOCExecRule{},
 	}
+
+	// Dynamic rules directory precedence: CLI -rules-dir overrides agent.json rules_dir
+	effectiveRulesDir := cfg.RulesDir
+	if *rulesDirFlag != "" {
+		effectiveRulesDir = *rulesDirFlag
+	}
+
+	if effectiveRulesDir != "" {
+		dynRules, warnings, err := detection.LoadDynamicRules(effectiveRulesDir)
+		if err != nil {
+			log.Fatalf("Failed to load dynamic rules from %s: %v", effectiveRulesDir, err)
+		}
+		for _, w := range warnings {
+			log.Printf("[Detection Loader Warning] %s", w)
+		}
+		activeRules = append(activeRules, dynRules...)
+	}
+
 	log.Printf("Production detection engine initialized with %d active deterministic rules", len(activeRules))
 	detEngine := detection.NewEngine(db, activeRules)
 
@@ -135,6 +154,7 @@ func main() {
 	// Phase 4.3: Initialize resource governance infrastructure (synchronous, on-demand).
 	// Recurring endpoint background sampling is not enabled.
 	// Storage pressure evaluation remains unresolved pending an authoritative persistence budget policy.
+	adaptationMgr := governor.NewAdaptationManager()
 	var coordinator *governor.Coordinator
 	var reporter *resourcereport.Reporter
 	var measureJoin func() error = func() error { return nil }
@@ -151,6 +171,7 @@ func main() {
 			RecoveryDuration: 30 * time.Second,
 		}, time.Now, func(tr governor.Transition) {
 			resourceMetrics.RecordTransition(tr)
+			adaptationMgr.OnTransition(tr)
 			log.Printf("Resource state %s -> %s: %s", tr.PreviousState, tr.NewState, tr.Reason)
 		})
 		if governorErr != nil {
@@ -238,12 +259,14 @@ func main() {
 	}
 
 	fsCol := filesystem.NewCollector(cfg)
+	adaptationMgr.Register(fsCol)
 	log.Println("Starting Filesystem Collector...")
 	if err := fsCol.Start(ctx, eventQ.In()); err != nil {
 		log.Fatalf("Filesystem collector failed to start: %v", err)
 	}
 
 	invCol := inventory.NewCollector(cfg)
+	adaptationMgr.Register(invCol)
 	log.Println("Starting Inventory Collector...")
 	if err := invCol.Start(ctx, eventQ.In()); err != nil {
 		log.Fatalf("Inventory collector failed to start: %v", err)

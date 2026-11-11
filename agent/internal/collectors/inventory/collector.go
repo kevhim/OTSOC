@@ -7,11 +7,13 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 
 	"redcyberfox/agent/internal/config"
+	"redcyberfox/agent/internal/governor"
 	"redcyberfox/pkg/events"
 )
 
@@ -23,6 +25,30 @@ type Collector struct {
 	wg      sync.WaitGroup
 	started bool
 	stopped bool
+
+	resourceState atomic.Pointer[string]
+	skippedCycles atomic.Uint64
+}
+
+// SetResourceState updates the operating resource state for this collector,
+// allowing dynamic throttling in RESOURCE-SAVER or complete suspension in EMERGENCY.
+func (c *Collector) SetResourceState(state governor.HostResourceState) {
+	s := string(state)
+	c.resourceState.Store(&s)
+}
+
+// GetResourceState returns the current resource state, defaulting to StateNormal.
+func (c *Collector) GetResourceState() governor.HostResourceState {
+	ptr := c.resourceState.Load()
+	if ptr == nil {
+		return governor.StateNormal
+	}
+	return governor.HostResourceState(*ptr)
+}
+
+// SkippedCyclesTotal returns the count of periodic inventory snapshots skipped due to resource pressure.
+func (c *Collector) SkippedCyclesTotal() uint64 {
+	return c.skippedCycles.Load()
 }
 
 func NewCollector(cfg *config.Config) *Collector {
@@ -96,6 +122,17 @@ func (c *Collector) run(ctx context.Context, out chan<- *events.CanonicalEvent) 
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				state := c.GetResourceState()
+				if state == governor.StateEmergency {
+					c.skippedCycles.Add(1)
+					continue
+				}
+				if state == governor.StateResourceSaver {
+					// In RESOURCE-SAVER mode, throttle periodic scanning (doubles effective interval)
+					if c.skippedCycles.Add(1)%2 == 1 {
+						continue
+					}
+				}
 				c.takeSnapshot(ctx, out)
 			}
 		}
@@ -106,6 +143,12 @@ func (c *Collector) run(ctx context.Context, out chan<- *events.CanonicalEvent) 
 }
 
 func (c *Collector) takeSnapshot(ctx context.Context, out chan<- *events.CanonicalEvent) {
+	state := c.GetResourceState()
+	if state == governor.StateEmergency {
+		c.skippedCycles.Add(1)
+		return
+	}
+
 	qualityFlags := []string{}
 
 	hostname, err := os.Hostname()

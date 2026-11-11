@@ -130,3 +130,38 @@ func TestInventoryCollector_ShutdownWhileBlocked(t *testing.T) {
 		t.Fatalf("Stop hung")
 	}
 }
+
+func TestInventoryCollector_ResourceAdaptation(t *testing.T) {
+	cfg := &config.Config{
+		TenantID: "tenant-1",
+		SiteID:   "site-1",
+	}
+	col := NewCollector(cfg)
+	out := make(chan *events.CanonicalEvent, 5)
+	ctx := context.Background()
+
+	// 1. In StateEmergency, snapshot is skipped
+	col.SetResourceState("EMERGENCY")
+	col.takeSnapshot(ctx, out)
+	select {
+	case ev := <-out:
+		t.Fatalf("unexpected snapshot emitted during EMERGENCY mode: %v", ev)
+	default:
+		// Expected: skipped
+	}
+	if col.SkippedCyclesTotal() != 1 {
+		t.Fatalf("expected skippedCycles to be 1, got %d", col.SkippedCyclesTotal())
+	}
+
+	// 2. In StateNormal, snapshot is collected
+	col.SetResourceState("NORMAL")
+	col.takeSnapshot(ctx, out)
+	select {
+	case ev := <-out:
+		if ev.Category != "inventory" {
+			t.Errorf("expected category inventory, got %s", ev.Category)
+		}
+	default:
+		t.Fatal("expected snapshot to be emitted in NORMAL mode")
+	}
+}

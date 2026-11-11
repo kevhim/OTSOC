@@ -1,7 +1,35 @@
 # Current State
 
-- **Current Git Branch**: `fix/correctness-remediation-checkpoint`
+- **Current Git Branch**: `feature/phase-4-rules-governor-completion`
 - **Current Commit Hash**: `HEAD`
+
+## Phase 4 Dynamic YARA-X Rule Loader & Safe Resource Governor Adaptation (2026-11-11)
+- **Status**: Completed on branch `feature/phase-4-rules-governor-completion`.
+- **Phase 4 Status**: Remains **OPEN**. Do not calibrate governor thresholds or begin Phase 5 until physical low-spec hardware qualification and storage budget calibration are performed.
+- **Key Deliverables & Implemented Features**:
+  1. **Manifest-Backed YARA-X Rule Loader (`agent/internal/detection/`)**:
+     - Spec and schema: `docs/implementation/phase_4_optional_yarax_rules_dir_design.md`.
+     - Manifest schema verification: `agent/internal/detection/manifest.go` enforces mandatory `manifest.json` with `manifest_version: "1.0"`, bounds rules to $\le 64$, bounds individual rule file size to $\le 256\text{ KiB}$, and bounds manifest size to $\le 512\text{ KiB}$.
+     - Strict path sandboxing: rejects directory traversal (`..`), forward/backward slashes, volume specifiers (`:`), and symbolic links (`os.ModeSymlink`). Requires `.yar` or `.yara` extensions.
+     - Cryptographic integrity: strictly verifies computed SHA-256 digests against manifest declarations; tampered files or checksum mismatches fail bundle validation and abort loading.
+     - Pure-Go / CGO portability:
+       - `loader_cgo.go` (`//go:build cgo`): compiles validated sources under a 5.0s compilation timeout. Implements degraded startup: individual rule compilation errors are logged as observable warnings without failing the entire bundle, appending valid rules to `activeRules`.
+       - `loader_nocgo.go` (`//go:build !cgo`): runs full bundle manifest and integrity checks. When valid, returns an explicit operational warning stating CGO/native YARA-X is disabled in this binary, preventing silent false-positives while maintaining clean cross-compilation on platforms without 64-bit C toolchains.
+     - Built-in baseline preservation: `RealIOCExecRule` (`LOCAL-IOC-EXEC-001`, pure Go) remains unconditionally active.
+     - Configuration precedence: CLI flag `-rules-dir` takes strict precedence over `agent.json:rules_dir`.
+  2. **Safe Resource Governor Adaptation (`agent/internal/governor/adaptation.go`)**:
+     - `AdaptableCollector` interface and `AdaptationManager`: coordinates synchronous, non-blocking state propagation from `governor.Transition` to registered non-critical collectors.
+     - Safety-Critical Invariant: Safety-critical OT security collectors (`process`, `network`, `usb`) do NOT implement `AdaptableCollector` and are NEVER suspended or throttled regardless of host pressure.
+     - Non-Critical Telemetry Adaptation:
+       - `filesystem.Collector`: In `StateNormal`, all events are admitted. In `StateResourceSaver`, high-frequency `FILE_MODIFY` events are throttled/dropped (recorded in `DroppedEventsTotal()`), while structural mutations (`FILE_CREATE`, `FILE_DELETE`, `FILE_RENAME`) are admitted. In `StateEmergency`, non-critical filesystem collection is completely suspended, protecting host disk/queue capacity.
+       - `inventory.Collector`: In `StateNormal`, standard periodic snapshots execute. In `StateResourceSaver`, periodic snapshot frequency is throttled (50% deferred, doubling effective interval). In `StateEmergency`, periodic snapshot collection is suspended (recorded in `SkippedCyclesTotal()`).
+     - Recovery: Dynamic transitions back to `StateNormal` restore full event processing and scheduling.
+  3. **Verification Suite**:
+     - Full Go unit and integration test suite passing with `CGO_ENABLED="0"` (all 20+ packages).
+     - `go vet ./...` clean with zero warnings.
+     - Code formatting: `gofmt -l` clean.
+     - Frontend dev server running on `http://localhost:5173/` (Vite v8.2.2).
+     - Frontend validation: `npm test` (request isolation), `oxlint` (0 errors, 0 warnings), production build `tsc -b && vite build` passing cleanly.
 
 ## Phase 4 Qualification & Evidence Hardening Checkpoint (2026-11-10)
 - **Status**: Completed on branch `fix/correctness-remediation-checkpoint`.

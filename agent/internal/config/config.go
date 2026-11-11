@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strings"
 )
 
 type Config struct {
@@ -17,6 +18,7 @@ type Config struct {
 	InventoryInterval string   `json:"inventory_interval,omitempty"`
 	NetworkInterval   string   `json:"network_interval,omitempty"`
 	MonitorPaths      []string `json:"monitor_paths,omitempty"`
+	RulesDir          string   `json:"rules_dir,omitempty"`
 }
 
 func Load(path string) (*Config, error) {
@@ -55,6 +57,14 @@ func (c *Config) Validate() error {
 	} {
 		if len(id.value) > 128 || !idPattern.MatchString(id.value) {
 			return fmt.Errorf("%s must be 1-128 letters, digits, or hyphens", id.name)
+		}
+	}
+	if c.RulesDir != "" {
+		if strings.TrimSpace(c.RulesDir) == "" {
+			return errors.New("rules_dir must not be blank")
+		}
+		if strings.ContainsRune(c.RulesDir, '\x00') {
+			return errors.New("rules_dir contains null bytes")
 		}
 	}
 	return nil

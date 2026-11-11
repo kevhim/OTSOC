@@ -65,6 +65,8 @@ func TestConfigRejectsInvalidEndpointAndIdentifiers(t *testing.T) {
 		{"URL userinfo", Config{APIAddr: "http://user:secret@server:8081", TenantID: "t", SiteID: "s"}},
 		{"invalid tenant", Config{APIAddr: "http://localhost:8081", TenantID: "tenant_bad", SiteID: "s"}},
 		{"invalid site", Config{APIAddr: "http://localhost:8081", TenantID: "t", SiteID: "site bad"}},
+		{"blank rules_dir", Config{APIAddr: "http://localhost:8081", TenantID: "t", SiteID: "s", RulesDir: "   "}},
+		{"null byte rules_dir", Config{APIAddr: "http://localhost:8081", TenantID: "t", SiteID: "s", RulesDir: "rules\x00dir"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -72,5 +74,17 @@ func TestConfigRejectsInvalidEndpointAndIdentifiers(t *testing.T) {
 				t.Fatalf("expected invalid config to be rejected")
 			}
 		})
+	}
+}
+
+func TestConfigValidRulesDir(t *testing.T) {
+	cfg := Config{
+		APIAddr:  "http://localhost:8081",
+		TenantID: "tenant-1",
+		SiteID:   "site-1",
+		RulesDir: "/etc/redcyberfox/rules.d",
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid config with rules_dir to pass, got: %v", err)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"redcyberfox/agent/internal/config"
 	"redcyberfox/pkg/events"
 )
@@ -234,5 +235,88 @@ func TestFilesystemCollector_ShutdownWhileBlocked(t *testing.T) {
 		// Success, Stop() returned
 	case <-time.After(2 * time.Second):
 		t.Fatalf("Collector Stop() hung indefinitely while output channel was blocked")
+	}
+}
+
+func TestFilesystemCollector_ResourceAdaptation(t *testing.T) {
+	cfg := &config.Config{
+		TenantID: "tenant-1",
+		SiteID:   "site-1",
+	}
+	col := NewCollector(cfg)
+	out := make(chan *events.CanonicalEvent, 10)
+	ctx := context.Background()
+
+	// 1. In StateNormal: CREATE and WRITE both emit events
+	col.SetResourceState("NORMAL")
+	col.handleEvent(ctx, fsnotify.Event{Name: "test.txt", Op: fsnotify.Create}, out)
+	select {
+	case ev := <-out:
+		if ev.Action != "FILE_CREATE" {
+			t.Errorf("expected FILE_CREATE in NORMAL mode, got %s", ev.Action)
+		}
+	default:
+		t.Fatal("expected FILE_CREATE to be emitted in NORMAL mode")
+	}
+
+	col.handleEvent(ctx, fsnotify.Event{Name: "test.txt", Op: fsnotify.Write}, out)
+	select {
+	case ev := <-out:
+		if ev.Action != "FILE_MODIFY" {
+			t.Errorf("expected FILE_MODIFY in NORMAL mode, got %s", ev.Action)
+		}
+	default:
+		t.Fatal("expected FILE_MODIFY to be emitted in NORMAL mode")
+	}
+
+	// 2. Transition to StateResourceSaver: WRITE is throttled, CREATE is admitted
+	col.SetResourceState("RESOURCE-SAVER")
+	droppedBefore := col.DroppedEventsTotal()
+	col.handleEvent(ctx, fsnotify.Event{Name: "test.txt", Op: fsnotify.Write}, out)
+	select {
+	case ev := <-out:
+		t.Fatalf("expected WRITE to be throttled in RESOURCE-SAVER mode, got %s", ev.Action)
+	default:
+		// Succeeded: throttled
+	}
+	if col.DroppedEventsTotal() != droppedBefore+1 {
+		t.Errorf("expected dropped count to increment by 1, got %d", col.DroppedEventsTotal())
+	}
+
+	col.handleEvent(ctx, fsnotify.Event{Name: "test.txt", Op: fsnotify.Create}, out)
+	select {
+	case ev := <-out:
+		if ev.Action != "FILE_CREATE" {
+			t.Errorf("expected FILE_CREATE in RESOURCE-SAVER mode, got %s", ev.Action)
+		}
+	default:
+		t.Fatal("expected FILE_CREATE to be emitted in RESOURCE-SAVER mode")
+	}
+
+	// 3. Transition to StateEmergency: all events are suspended
+	col.SetResourceState("EMERGENCY")
+	droppedBefore = col.DroppedEventsTotal()
+	col.handleEvent(ctx, fsnotify.Event{Name: "test.txt", Op: fsnotify.Create}, out)
+	col.handleEvent(ctx, fsnotify.Event{Name: "test.txt", Op: fsnotify.Write}, out)
+	select {
+	case ev := <-out:
+		t.Fatalf("expected all events to be suspended in EMERGENCY mode, got %s", ev.Action)
+	default:
+		// Succeeded: suspended
+	}
+	if col.DroppedEventsTotal() != droppedBefore+2 {
+		t.Errorf("expected dropped count to increment by 2 in EMERGENCY, got %d", col.DroppedEventsTotal())
+	}
+
+	// 4. Recovery back to StateNormal: events are admitted again
+	col.SetResourceState("NORMAL")
+	col.handleEvent(ctx, fsnotify.Event{Name: "test.txt", Op: fsnotify.Create}, out)
+	select {
+	case ev := <-out:
+		if ev.Action != "FILE_CREATE" {
+			t.Errorf("expected FILE_CREATE after recovery to NORMAL, got %s", ev.Action)
+		}
+	default:
+		t.Fatal("expected FILE_CREATE to be emitted after recovery to NORMAL")
 	}
 }
