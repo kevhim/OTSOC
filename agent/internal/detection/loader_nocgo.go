@@ -4,6 +4,7 @@ package detection
 
 import (
 	"fmt"
+	"log"
 )
 
 // LoadDynamicRules validates the manifest in rulesDir when CGO is disabled.
@@ -16,10 +17,15 @@ func LoadDynamicRules(rulesDir string) ([]Rule, []string, error) {
 		return nil, nil, nil
 	}
 
-	_, _, err := LoadAndValidateManifest(rulesDir)
+	manifest, sources, err := LoadAndValidateManifest(rulesDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("YARA-X rule bundle validation failed: %w", err)
 	}
+
+	_ = manifest
+
+	log.Printf("[Detection Loader] Rule bundle integrity verified via SHA-256 (%d rules in %s). Cryptographic publisher authentication is deferred to Phase 9 PKI.",
+		len(sources), rulesDir)
 
 	warning := fmt.Sprintf("YARA-X dynamic rules directory configured (%s), but CGO/native YARA-X is disabled in this binary. Dynamic rules skipped.", rulesDir)
 	return nil, []string{warning}, nil

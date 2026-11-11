@@ -197,7 +197,14 @@ func main() {
 				if stepErr != nil && !errors.Is(stepErr, governor.ErrMissingStorageBudget) {
 					log.Printf("Resource coordinator initial baseline sample error: %v", stepErr)
 				}
-				log.Printf("Resource governor coordinator initialized (on-demand mode, initial step ready=%v evaluated=%v storageBlocked=%v)",
+				// Architecture Boundary & Runtime Distinction:
+				// 1. Collector Adaptation Subsystem: Fully wired and registered (Filesystem, Inventory).
+				//    Collectors safely transition between NORMAL, RESOURCE-SAVER, and EMERGENCY when signaled.
+				// 2. Autonomous Runtime Daemon Enforcement: Inactive during ordinary production operation
+				//    (no background tickers or unscheduled loops; activates only in observational measurement mode via -measure-duration).
+				// 3. Storage Budget Approval Gate: StorageBudgetBytes is strictly 0 to guarantee storage pressure
+				//    evaluation remains blocked until low-spec hardware budgets are formally approved.
+				log.Printf("[Resource Governor] Status: Collector adaptation subsystem wired. Runtime coordinator in on-demand mode (ready=%v evaluated=%v). Storage evaluation gated (StorageBudgetBytes=0, StorageBlocked=%v).",
 					stepRes.Ready, stepRes.Evaluated, stepRes.StorageBlocked)
 
 				// Measurement Runner (bounded observational mode)

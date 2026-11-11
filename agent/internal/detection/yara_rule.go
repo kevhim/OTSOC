@@ -4,19 +4,14 @@ package detection
 
 import (
 	"fmt"
-	"io"
-	"os"
+	"time"
 
 	yara_x "github.com/VirusTotal/yara-x/go"
 	"redcyberfox/pkg/events"
 )
 
-// Provisional Limits
-// - Artifact input is bounded to 50 MB. Oversized files return an explicit error and are not evaluated.
-// - Artifact input is provisionally bounded to 50 MB. Total process/native memory behavior has not yet been fully characterized. Low-spec suitability remains a Phase 4 validation item.
-// - Maximum artifacts evaluated per event is 1.
-// - YARA rule compilation happens exactly once during rule initialization.
-const MaxArtifactSizeBytes = 50 * 1024 * 1024
+// PerRuleScanTimeout bounds scanner execution per individual rule evaluation.
+const PerRuleScanTimeout = 1 * time.Second
 
 // YaraRule is a local detection rule that evaluates artifacts using YARA-X.
 //
@@ -38,8 +33,14 @@ type YaraRule struct {
 }
 
 // NewYaraRule compiles the provided YARA source and returns a deterministic, reusable YaraRule.
+// Slow patterns and slow loops are rejected by the compiler to prevent catastrophic scanning denial of service.
+// Include directives are disabled to enforce file-sandboxing invariants.
 func NewYaraRule(id, version, severity string, confidence float64, reason string, attckEnt, attckICS []string, yaraSource string) (*YaraRule, error) {
-	compiler, err := yara_x.NewCompiler()
+	compiler, err := yara_x.NewCompiler(
+		yara_x.EnableIncludes(false),
+		yara_x.ErrorOnSlowPattern(true),
+		yara_x.ErrorOnSlowLoop(true),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create YARA-X compiler: %w", err)
 	}
@@ -111,40 +112,18 @@ func (r *YaraRule) Evaluate(ev *events.CanonicalEvent) (bool, error) {
 		return false, nil
 	}
 
-	return r.evaluateFile(artifactPath)
+	return r.evaluateFile(ev.EventID, artifactPath)
 }
 
-func (r *YaraRule) evaluateFile(path string) (bool, error) {
-	fileInfo, err := os.Stat(path)
+func (r *YaraRule) evaluateFile(eventID, path string) (bool, error) {
+	data, err := GetArtifactBytes(eventID, path)
 	if err != nil {
-		// Missing artifact or permission failure
-		return false, fmt.Errorf("failed to stat artifact at %s: %w", path, err)
-	}
-
-	if fileInfo.Size() > MaxArtifactSizeBytes {
-		// Bounded input enforcement
-		return false, fmt.Errorf("oversized artifact: %s (size %d bytes exceeds provisional limit of %d bytes)", path, fileInfo.Size(), MaxArtifactSizeBytes)
-	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		// Read/permission failure
-		return false, fmt.Errorf("failed to open artifact at %s: %w", path, err)
-	}
-	defer f.Close()
-
-	// Since we know size <= 50MB, read all.
-	// Artifact reading currently uses io.ReadAll after a bounded reader, causing additional transient allocations due to slice growth. Preallocation based on validated file size may reduce allocation overhead and is a Phase 4 optimization candidate.
-	// Bounded read using io.LimitReader for absolute safety against mid-read file growth.
-	data, err := io.ReadAll(io.LimitReader(f, MaxArtifactSizeBytes+1))
-	if err != nil {
-		return false, fmt.Errorf("failed to read artifact at %s: %w", path, err)
-	}
-	if len(data) > MaxArtifactSizeBytes {
-		return false, fmt.Errorf("oversized artifact detected during read: %s", path)
+		return false, err
 	}
 
 	scanner := yara_x.NewScanner(r.compiledRules)
+	defer scanner.Destroy()
+	scanner.SetTimeout(PerRuleScanTimeout)
 
 	matches, err := scanner.Scan(data)
 	if err != nil {

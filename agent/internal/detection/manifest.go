@@ -31,6 +31,16 @@ var ruleIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 // RuleManifest defines the cryptographic manifest file (manifest.json) required
 // in any dynamic rules directory.
+//
+// Trust Boundary & Cryptographic Authentication Architecture:
+// The SHA-256 digest in RuleEntry guarantees local file integrity against accidental
+// corruption or unauthorized modification of rule files without manifest tampering.
+// It does NOT provide cryptographic publisher authentication. An actor with write access
+// to rules_dir can rewrite both manifest.json and the rule files. Cryptographic publisher
+// authentication (e.g. Ed25519 signature verification against a trusted control-plane
+// public key) is an explicit Phase 9 gate (RuleManifest.Signature).
+// In Phase 4, dynamic rules directories must be owned by and restricted to root/Administrator
+// filesystem permissions to prevent local privilege escalation or tampering.
 type RuleManifest struct {
 	ManifestVersion string      `json:"manifest_version"`
 	GeneratedAt     string      `json:"generated_at,omitempty"`
@@ -67,9 +77,12 @@ func LoadAndValidateManifest(rulesDir string) (*RuleManifest, []ValidatedRuleSou
 	}
 
 	cleanDir := filepath.Clean(rulesDir)
-	info, err := os.Stat(cleanDir)
+	info, err := os.Lstat(cleanDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("rules_dir inaccessible: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, fmt.Errorf("rules_dir %s cannot be a symbolic link (rejected)", cleanDir)
 	}
 	if !info.IsDir() {
 		return nil, nil, fmt.Errorf("rules_dir %s is not a directory", cleanDir)

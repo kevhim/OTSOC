@@ -3,6 +3,39 @@
 - **Current Git Branch**: `feature/phase-4-rules-governor-completion`
 - **Current Commit Hash**: `HEAD`
 
+## Phase 4 Independent Audit Remediation & YARA-X Resource Bounding (2026-11-11)
+- **Status**: Completed on branch `feature/phase-4-rules-governor-completion`.
+- **Phase 4 Status**: Remains **OPEN**. Do not calibrate governor thresholds or begin Phase 5 until physical low-spec hardware qualification and storage budget calibration are performed.
+- **Key Deliverables & Implemented Fixes**:
+  1. **Governor Adaptation State-Ordering Race Elimination**:
+     - Redesigned `AdaptationManager` in `agent/internal/governor/adaptation.go` with dual synchronization: `stateMu sync.RWMutex` for non-blocking state reads, and `dispatchMu sync.Mutex` strictly serializing collector registration, initial state dispatch, and transition broadcasts.
+     - Deduplicated collector registrations to prevent repeated state delivery.
+     - Added deterministic concurrency regression tests in `agent/internal/governor/adaptation_test.go` (`TestAdaptationManager_ConcurrentRegisterAndTransition_NoStaleNormal`, `TestAdaptationManager_DeduplicateRegistration`, `TestAdaptationManager_NoDeadlockOnReentrantQuery`) passing with 0 data races under `-race`.
+  2. **YARA-X File Read Amplification Elimination & Event-Scoped Bounded Cache**:
+     - Implemented `agent/internal/detection/artifact_cache.go`: caches preallocated bounded artifact slices scoped by `(eventID, path)` with bounded preallocation up to 50 MB (`MaxArtifactSizeBytes`).
+     - Verified in `TestYaraRule_64RulesWorkloadEvaluatesArtifactOnce`: 64 dynamic YARA rules evaluating a 5 MB artifact execute with exactly 1 disk read and 63 cache hits (64x reduction in disk I/O and heap allocations).
+     - Engine evaluation safely purges the event's memory via `defer ClearArtifactCache(ev.EventID)` upon evaluation completion.
+  3. **Cumulative Scan Duration Budget & Bounded Compilers**:
+     - Added `DefaultMaxCumulativeScanDuration = 2500 * time.Millisecond` in `agent/internal/detection/engine.go` to halt runaway rule evaluation if cumulative scanning takes longer than 2.5 seconds. Telemetry event durability and prior findings are strictly preserved.
+     - Added `PerRuleScanTimeout = 1 * time.Second` and `scanner.Destroy()` via defer to immediately release native scanner memory.
+     - Enabled `yara_x.EnableIncludes(false)`, `yara_x.ErrorOnSlowPattern(true)`, and `yara_x.ErrorOnSlowLoop(true)` in `NewYaraRule` to reject slow regex patterns, slow loops, and include directives before scanning begins.
+  4. **Compilation Timeout Wait Deadline & CGO Boundary**:
+     - Documented the architectural CGO non-preemption boundary in `loader_cgo.go`. CompilationTimeout serves as an authoritative wait deadline for the caller. Done channels are buffered (capacity 1) to eliminate worker goroutine leaks.
+  5. **Rule Bundle Trust Boundary & Symlink Sandboxing**:
+     - Documented in `manifest.go`, `loader_cgo.go`, and `loader_nocgo.go` that SHA-256 verifies local file integrity against manifest declarations, while publisher authentication is an explicit Phase 9 PKI gate. Dynamic rule directories must be restricted to root/Administrator permissions on the local OS.
+     - Added `os.Lstat` verification on `rules_dir` in `LoadAndValidateManifest` to reject directory symbolic links.
+  6. **Linux Shell Scripts CRLF Normalization & .gitattributes**:
+     - Normalized `scripts/verify-linux.sh`, `tools/validate_linux_usb.sh`, and `tools/build_linux_usbvalidator.sh` from CRLF to LF.
+     - Added `*.sh text eol=lf` to `.gitattributes`.
+     - Verified clean syntax on all three scripts via `bash -n` (exit code 0).
+  7. **Endpoint Runtime Governor Integration Clarification**:
+     - Updated `agent/cmd/endpoint/main.go` logging and commentary to clearly distinguish completed collector adaptation infrastructure (fully registered and active) from active runtime autonomous daemon enforcement (on-demand mode; background loop only active in observational `-measure-duration` mode).
+     - Preserved `StorageBudgetBytes: 0` to ensure automated storage pressure evaluation remains safely gated pending hardware qualification.
+  8. **Comprehensive Verification**:
+     - All 15 runnable checks in `scripts/verify-phase4.ps1 -Race -NativeDetection` pass cleanly.
+     - Full Go unit/integration test suites passing under Go 1.26 with race detector (`-race`) and native `libyara_x_capi` 1.20.0.
+     - Frontend dashboard build and lint passing with 0 errors/warnings.
+
 ## Phase 4 Native YARA-X Verification, Governor Race Analysis & Storage Budget Calibration (2026-11-11)
 - **Status**: Completed on branch `feature/phase-4-rules-governor-completion`.
 - **Phase 4 Status**: Remains **OPEN**. Do not calibrate governor thresholds or begin Phase 5 until physical low-spec hardware qualification and storage budget calibration are performed.

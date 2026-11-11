@@ -4,11 +4,16 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/google/uuid"
 	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
 )
+
+// DefaultMaxCumulativeScanDuration bounds total rule evaluation time per event
+// to prevent CPU/IO exhaustion when large rule sets scan artifacts.
+const DefaultMaxCumulativeScanDuration = 2500 * time.Millisecond
 
 // Rule represents a deterministic local detection rule.
 type Rule interface {
@@ -24,16 +29,23 @@ type Rule interface {
 
 // Engine evaluates durable telemetry events against a set of rules.
 type Engine struct {
-	db    interfaces.Storage
-	rules []Rule
+	db                        interfaces.Storage
+	rules                     []Rule
+	maxCumulativeScanDuration time.Duration
 }
 
 // NewEngine creates a new deterministic synchronous detection engine.
 func NewEngine(db interfaces.Storage, rules []Rule) *Engine {
 	return &Engine{
-		db:    db,
-		rules: rules,
+		db:                        db,
+		rules:                     rules,
+		maxCumulativeScanDuration: DefaultMaxCumulativeScanDuration,
 	}
+}
+
+// SetMaxCumulativeScanDuration configures the maximum total scanning time permitted per event.
+func (e *Engine) SetMaxCumulativeScanDuration(d time.Duration) {
+	e.maxCumulativeScanDuration = d
 }
 
 // Evaluate runs all loaded rules against the event and persists any findings.
@@ -45,15 +57,26 @@ func (e *Engine) Evaluate(ctx context.Context, ev *events.CanonicalEvent) {
 			log.Printf("[Detection Engine] Recovered from panic during Evaluate loop: %v", r)
 		}
 	}()
+	// Ensure event-scoped artifact cache is immediately evicted when evaluation completes
+	defer ClearArtifactCache(ev.EventID)
 
 	// Do not evaluate findings against rules to prevent loops, though the rule logic might do this too.
 	if ev.Category == "detection/finding" {
 		return
 	}
 
-	for _, rule := range e.rules {
+	var cumulativeDuration time.Duration
+	for idx, rule := range e.rules {
+		if e.maxCumulativeScanDuration > 0 && cumulativeDuration >= e.maxCumulativeScanDuration {
+			log.Printf("[Detection Engine] Cumulative scan budget exceeded (%v >= %v) for event %s; skipping remaining %d rules",
+				cumulativeDuration, e.maxCumulativeScanDuration, ev.EventID, len(e.rules)-idx)
+			break
+		}
+
+		start := time.Now()
 		// Individual rule evaluation panic boundary
 		e.evaluateRuleSafe(ctx, ev, rule)
+		cumulativeDuration += time.Since(start)
 	}
 }
 

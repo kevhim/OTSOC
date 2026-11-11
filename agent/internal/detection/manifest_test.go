@@ -319,3 +319,21 @@ func TestManifest_ValidSingleAndMultiRules(t *testing.T) {
 		t.Fatalf("rule source content mismatch")
 	}
 }
+
+func TestManifest_DirectorySymlinkRejection(t *testing.T) {
+	dir := t.TempDir()
+	subDir := filepath.Join(dir, "actual_rules")
+	if err := os.Mkdir(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPath := filepath.Join(dir, "symlinked_rules")
+	err := os.Symlink(subDir, symlinkPath)
+	if err != nil {
+		t.Skip("symlinks not supported without admin privileges on this environment")
+	}
+
+	_, _, err = LoadAndValidateManifest(symlinkPath)
+	if err == nil || !strings.Contains(err.Error(), "cannot be a symbolic link") {
+		t.Fatalf("expected symlinked directory to be rejected, got: %v", err)
+	}
+}

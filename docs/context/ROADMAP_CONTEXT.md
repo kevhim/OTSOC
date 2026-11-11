@@ -57,6 +57,20 @@
 - Phase 2E.4 completes cross-source regression with a shared production ingestion engine, unified event ID ownership, single 10-second global shutdown drain deadline, SQLite contention resilience, and deterministic error cause preservation.
 
 
+## Phase 4 Independent Audit Remediation & YARA-X Resource Bounding (2026-11-11)
+- **Status**: Completed on branch `feature/phase-4-rules-governor-completion`.
+- **Milestone Status**: Phase 4 remains **OPEN**. Do not calibrate governor thresholds or begin Phase 5.
+- **Key Deliverables**:
+  - Governor adaptation state-ordering race eliminated in `agent/internal/governor/adaptation.go` using dual-mutex serialization and deduplication; verified with deterministic concurrent registration/transition tests under `-race`.
+  - YARA-X artifact reading amplification eliminated via event-scoped cache (`agent/internal/detection/artifact_cache.go`); verified that 64 loaded rules scanning a 5 MB artifact perform exactly 1 disk read and 63 cache hits.
+  - Cumulative scan duration budget (`DefaultMaxCumulativeScanDuration = 2.5s`) added to `Engine.Evaluate` with per-rule scanner timeout (1.0s) and immediate `scanner.Destroy()` deallocation.
+  - Native compiler bounded with `EnableIncludes(false)`, `ErrorOnSlowPattern(true)`, and `ErrorOnSlowLoop(true)` in `NewYaraRule`.
+  - CGO non-preemption boundary documented; compilation timeout wait deadline verified.
+  - Trust boundary clarified (SHA-256 integrity vs Phase 9 PKI publisher authentication); directory symlink rejection enforced.
+  - Linux shell scripts (`scripts/verify-linux.sh`, `tools/validate_linux_usb.sh`, `tools/build_linux_usbvalidator.sh`) normalized to LF with `*.sh text eol=lf` in `.gitattributes`; syntax verified via `bash -n`.
+  - Endpoint runtime governor integration clarified in comments and logs; `StorageBudgetBytes: 0` gate preserved.
+  - Full Phase 4 test suite passing with race detector (`-race`) and native `libyara_x_capi` 1.20.0.
+
 ## Phase 4 Native YARA-X Verification, Governor Race Analysis & Storage Budget Calibration (2026-11-11)
 - **Status**: Completed on branch `feature/phase-4-rules-governor-completion`.
 - **Milestone Status**: Phase 4 remains **OPEN**. Do not calibrate governor thresholds or begin Phase 5.
