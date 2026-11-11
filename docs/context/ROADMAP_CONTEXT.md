@@ -57,6 +57,17 @@
 - Phase 2E.4 completes cross-source regression with a shared production ingestion engine, unified event ID ownership, single 10-second global shutdown drain deadline, SQLite contention resilience, and deterministic error cause preservation.
 
 
+## Phase 4 Native YARA-X Verification, Governor Race Analysis & Storage Budget Calibration (2026-11-11)
+- **Status**: Completed on branch `feature/phase-4-rules-governor-completion`.
+- **Milestone Status**: Phase 4 remains **OPEN**. Do not calibrate governor thresholds or begin Phase 5.
+- **Key Deliverables**:
+  - Native YARA-X compilation and end-to-end execution verified under MSYS2 MinGW-w64 toolchain (GCC 16.1.0) with native `libyara_x_capi` 1.20.0 (`TestLoadDynamicRules_EndToEndNativeExecution` and component workloads passing).
+  - CGO race detector verified on Governor, EventQueue, Integration, and Native YARA-X workloads with 0 data races.
+  - Strict hex decoding added to manifest validator; lock scope refined in `AdaptationManager.Register`.
+  - Docker Desktop Service (`com.docker.service`) stopped blocker documented with clear Windows resolution steps.
+  - Workstation measurements evaluated under the anti-extrapolation rule and classified as preliminary measurements only.
+  - Proposed 100 MiB defensible storage budget policy prepared for review; `StorageBudgetBytes: 0` preserved in production.
+
 ## Phase 4 Dynamic YARA-X Rule Loader & Safe Resource Governor Adaptation (2026-11-11)
 - **Status**: Completed on branch `feature/phase-4-rules-governor-completion`.
 - **Milestone Status**: Phase 4 remains **OPEN**. Do not calibrate governor thresholds or begin Phase 5.

@@ -140,6 +140,9 @@ func LoadAndValidateManifest(rulesDir string) (*RuleManifest, []ValidatedRuleSou
 		if len(r.SHA256) != 64 {
 			return nil, nil, fmt.Errorf("rule %s specifies invalid sha256 checksum length (%d hex chars)", r.ID, len(r.SHA256))
 		}
+		if _, err := hex.DecodeString(r.SHA256); err != nil {
+			return nil, nil, fmt.Errorf("rule %s specifies non-hexadecimal sha256 checksum %q: %w", r.ID, r.SHA256, err)
+		}
 
 		ruleFilePath := filepath.Join(cleanDir, r.File)
 		fInfo, err := os.Lstat(ruleFilePath)

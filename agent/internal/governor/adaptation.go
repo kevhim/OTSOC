@@ -35,9 +35,11 @@ func (m *AdaptationManager) Register(c AdaptableCollector) {
 		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	currentState := m.state
 	m.collectors = append(m.collectors, c)
-	c.SetResourceState(m.state)
+	m.mu.Unlock()
+
+	c.SetResourceState(currentState)
 }
 
 // OnTransition propagates a governor transition to all registered non-critical collectors.

@@ -21,11 +21,15 @@ $ErrorActionPreference = "Continue"
 $repoRoot = (Resolve-Path "$PSScriptRoot\..").Path
 Set-Location $repoRoot
 
-# Auto-discover UCRT64 toolchain if installed in standard location (C:\msys64\ucrt64)
-if (Test-Path "C:\msys64\ucrt64\bin\gcc.exe") {
+# Auto-discover MINGW64 / UCRT64 toolchain if installed in standard locations
+if (Test-Path "C:\msys64\mingw64\bin\gcc.exe") {
+    $env:PATH = "C:\msys64\mingw64\bin;" + $env:PATH
+} elseif (Test-Path "C:\msys64\ucrt64\bin\gcc.exe") {
     $env:PATH = "C:\msys64\ucrt64\bin;" + $env:PATH
 }
-if (Test-Path "C:\msys64\ucrt64\lib\pkgconfig\yara_x_capi.pc") {
+if (Test-Path "C:\msys64\mingw64\lib\pkgconfig\yara_x_capi.pc") {
+    $env:PKG_CONFIG_PATH = "C:\msys64\mingw64\lib\pkgconfig;" + $env:PKG_CONFIG_PATH
+} elseif (Test-Path "C:\msys64\ucrt64\lib\pkgconfig\yara_x_capi.pc") {
     $env:PKG_CONFIG_PATH = "C:\msys64\ucrt64\lib\pkgconfig;" + $env:PKG_CONFIG_PATH
 }
 

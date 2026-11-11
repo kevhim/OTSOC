@@ -3,6 +3,34 @@
 - **Current Git Branch**: `feature/phase-4-rules-governor-completion`
 - **Current Commit Hash**: `HEAD`
 
+## Phase 4 Native YARA-X Verification, Governor Race Analysis & Storage Budget Calibration (2026-11-11)
+- **Status**: Completed on branch `feature/phase-4-rules-governor-completion`.
+- **Phase 4 Status**: Remains **OPEN**. Do not calibrate governor thresholds or begin Phase 5 until physical low-spec hardware qualification and storage budget calibration are performed.
+- **Key Deliverables & Verification Outcomes**:
+  1. **Native YARA-X Compilation & Execution (CGO Enabled)**:
+     - Discovered local MSYS2 MinGW-w64 toolchain (GCC 16.1.0, Target `x86_64-w64-mingw32`) and native `libyara_x_capi` 1.20.0 in `C:\msys64\mingw64`.
+     - Implemented `TestLoadDynamicRules_EndToEndNativeExecution` in `agent/internal/detection/loader_cgo_test.go`: proves dynamic manifest loading, native rule compilation, positive artifact matching, derived finding generation (`RuleID`, `RuleVersion`, `evidence_event_ids`), and negative match rejection on harmless artifacts.
+     - Ran native YARA-X component workload tests (`TestWorkload_YaraX_ComponentIntegration_PositiveVersusHarmlessDetection`): 30 harmless events (avg 3.8ms scanner, 591µs pipeline), 30 detection events (avg 605µs scanner, 1.03ms pipeline, 2.03x storage amplification), 100% durable event accounting.
+     - Ran Go race detector across Governor, EventQueue, Integration, and Native YARA-X workloads under CGO: 0 data races.
+  2. **Security & Concurrency Refinements**:
+     - Added strict 64-character hexadecimal decoding verification in `agent/internal/detection/manifest.go` (`hex.DecodeString`) to reject non-hex SHA-256 strings before file inspection.
+     - Refined lock scope in `agent/internal/governor/adaptation.go`: `c.SetResourceState(currentState)` is called outside `AdaptationManager.mu` to guarantee lock inversion freedom.
+     - Updated `scripts/verify-phase4.ps1` to auto-discover both `C:\msys64\mingw64` and `C:\msys64\ucrt64`.
+     - Ran `scripts/verify-phase4.ps1 -Race -NativeDetection`: 15/15 runnable checks PASS; 1 dependency gate (Linux runtime execution) explicitly reported as BLOCKED as expected on Windows host.
+  3. **Backend Integration & Docker Infrastructure Blocker**:
+     - Verified Docker Desktop installation (`Version: 29.7.2`).
+     - Blocker identified: `com.docker.service` (Docker Desktop Service) is stopped and cannot be started without Windows Administrator privileges (`Cannot open com.docker.service service on computer '.'`). Consequently, the Docker engine named pipe (`//./pipe/dockerDesktopLinuxEngine`) is unavailable.
+     - Clear Windows instructions provided for launching Docker Desktop elevated to start Compose services (`5433:5432` PostgreSQL, `6379:6379` Valkey).
+  4. **Phase 4 Resource Qualification & Anti-Extrapolation Rule**:
+     - Ran real bounded endpoint measurement mode (4s duration, 2s interval) producing structured report (`windows_qualification_report.json`).
+     - Result: `cpu_percent` 0.19%, `rss_bytes` 77.1 MB, `persistence_bytes` 3.4 MB (WAL), `queue_depth` 0, 0 dropped events.
+     - Qualification Finding: Current machine (16 logical CPUs, 8 GB RAM, NVMe SSD) is decidedly NOT representative of the target low-spec OT gateway (2 vCPU, 2-4 GB RAM, eMMC). Per `low_spec_acceptance_criteria.md`, workstation measurements are documented strictly as preliminary pipeline validations, not physical low-spec hardware qualification.
+  5. **Storage Budget Calibration Policy**:
+     - Analyzed real observed persistence growth: baseline 418 KB, 30 harmless events (+360 KB), 30 detection events (+804 KB with 2.03x amplification), WAL expansion up to 3.4 MB.
+     - Proposed defensible budget policy: 100 MiB default persistence budget (70 MiB soft SQLite quota, 30 MiB WAL/spill headroom; 70% Saver threshold, 90% Emergency threshold) for standard OT gateways; 50 MiB for embedded nodes.
+     - Identified evidence gaps: long-duration WAL checkpointing behavior and partition free-disk sensing.
+     - Invariant preserved: `StorageBudgetBytes: 0` remains configured in production pending formal policy approval.
+
 ## Phase 4 Dynamic YARA-X Rule Loader & Safe Resource Governor Adaptation (2026-11-11)
 - **Status**: Completed on branch `feature/phase-4-rules-governor-completion`.
 - **Phase 4 Status**: Remains **OPEN**. Do not calibrate governor thresholds or begin Phase 5 until physical low-spec hardware qualification and storage budget calibration are performed.

@@ -223,6 +223,18 @@ func TestManifest_InvalidSHA256OrTamperedContent(t *testing.T) {
 		t.Fatalf("expected error for bad SHA256 length, got: %v", err)
 	}
 
+	// Non-hex string of length 64
+	writeManifest(t, dir, &RuleManifest{
+		ManifestVersion: "1.0",
+		Rules: []RuleEntry{
+			{ID: "RULE-1", File: "test.yar", SHA256: strings.Repeat("z", 64)},
+		},
+	})
+	_, _, err = LoadAndValidateManifest(dir)
+	if err == nil || !strings.Contains(err.Error(), "non-hexadecimal sha256 checksum") {
+		t.Fatalf("expected error for non-hexadecimal SHA256, got: %v", err)
+	}
+
 	// Corrupted hash / tampering
 	corruptedHash := strings.Repeat("a", 64)
 	if corruptedHash == hash {
