@@ -379,21 +379,12 @@ export function App() {
         </div>
 
         <div className="topbar-right">
-          <div className="mode-pill" role="group" aria-label="Dashboard Data Mode">
-            <button
-              type="button"
-              className={`mode-btn ${demoMode ? 'active' : ''}`}
-              onClick={() => handleModeSwitch(true)}
-            >
-              Demo Simulation
-            </button>
-            <button
-              type="button"
-              className={`mode-btn ${!demoMode ? 'active' : ''}`}
-              onClick={() => handleModeSwitch(false)}
-            >
-              Live API
-            </button>
+          <div className="clock-badge" style={{ background: 'rgba(255,255,255,0.16)', border: '1px solid rgba(255,255,255,0.28)' }}>
+            {demoMode
+              ? demoState.wanOnline
+                ? '● Edge Sync Online'
+                : '● Local SQLite Survival'
+              : '● Live API Connected'}
           </div>
           <div className="clock-badge" title="Current live wall-clock time">
             {formatFullDateTime(clockMs)}
@@ -405,10 +396,9 @@ export function App() {
         {demoMode ? (
           <div className="banner demo">
             <div>
-              <strong>DEMO SIMULATION MODE (No Backend Required):</strong>{' '}
-              Showing realistic OT/edge security telemetry for{' '}
-              <strong>{demoState.siteName}</strong>. All timestamps are anchored dynamically to
-              your current system clock ({formatClock(demoState.sessionStartedAt)} session start).
+              <strong>{demoState.siteName}</strong> ({demoState.sector}) — Passive-first OT &amp;
+              edge monitoring active (session telemetry synchronized at{' '}
+              {formatClock(demoState.sessionStartedAt)}).
             </div>
             <button
               type="button"
@@ -421,7 +411,7 @@ export function App() {
         ) : (
           <div className="banner demo">
             <div>
-              <strong>LIVE BACKEND MODE:</strong> Polling <code>/v1/events</code> and{' '}
+              <strong>CENTRAL API CONNECTED:</strong> Polling <code>/v1/events</code> and{' '}
               <code>/v1/alerts</code> for tenant <strong>{tenantId}</strong>.
               {lastFetched ? ` Last updated at ${lastFetched}.` : ''}
             </div>
@@ -452,7 +442,7 @@ export function App() {
               className="action-btn secondary"
               onClick={() => handleModeSwitch(true)}
             >
-              Switch back to Demo Mode
+              Return to Site Overview
             </button>
           </div>
         )}
@@ -493,16 +483,16 @@ export function App() {
           {demoMode && (
             <div className="control-group">
               <button type="button" className="action-btn danger" onClick={handleTriggerAttack}>
-                Trigger USB → YARA-X → PLC Attack
+                Run USB → YARA-X → PLC Drill
               </button>
               <button type="button" className="action-btn warning" onClick={handleToggleWan}>
-                {demoState.wanOnline ? 'Simulate WAN Outage' : 'Restore WAN & Sync'}
+                {demoState.wanOnline ? 'Test WAN Outage' : 'Restore WAN & Sync'}
               </button>
               <button type="button" className="action-btn secondary" onClick={handleCycleGovernor}>
                 Governor: {demoState.governorMode}
               </button>
               <button type="button" className="action-btn secondary" onClick={handleResetDemo}>
-                Reset
+                Reset View
               </button>
             </div>
           )}

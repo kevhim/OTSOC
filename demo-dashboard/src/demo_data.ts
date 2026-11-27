@@ -651,7 +651,7 @@ export function createSimulatedAttackBurst(
       source: 'ot_sensor',
       category: 'ot/modbus_write_burst',
       protocol: 'Modbus/TCP',
-      summary: 'Live Attack Sim: Unauthorized Modbus FC 16 write burst detected on passive SPAN tap toward protection RTU',
+      summary: 'Unauthorized Modbus FC 16 write burst detected on passive SPAN tap toward protection RTU',
       seq_no: startSeqNo + 3,
       sync_state: syncState,
     },
@@ -665,7 +665,7 @@ export function createSimulatedAttackBurst(
       source: 'local_detection',
       category: 'detection/finding',
       protocol: 'YARA-X',
-      summary: 'Live Attack Sim: YARA-X local engine matched OT dropper signature (rule YARA-OT-MALWARE-001, 0.9 ms scan)',
+      summary: 'YARA-X local engine matched OT dropper signature (rule YARA-OT-MALWARE-001, 0.9 ms scan)',
       seq_no: startSeqNo + 2,
       sync_state: syncState,
     },
@@ -679,7 +679,7 @@ export function createSimulatedAttackBurst(
       source: 'filesystem_collector',
       category: 'file/create',
       protocol: 'Host',
-      summary: 'Live Attack Sim: Suspicious payload staged from removable USB onto legacy HMI disk',
+      summary: 'Suspicious payload staged from removable USB onto legacy HMI disk',
       seq_no: startSeqNo + 1,
       sync_state: syncState,
     },
@@ -693,7 +693,7 @@ export function createSimulatedAttackBurst(
       source: 'usb_collector',
       category: 'hardware/usb_attach',
       protocol: 'USB',
-      summary: 'Live Attack Sim: Unknown USB mass storage inserted on old operator terminal',
+      summary: 'Unknown USB mass storage inserted on old operator terminal',
       seq_no: startSeqNo,
       sync_state: syncState,
     },
@@ -701,14 +701,14 @@ export function createSimulatedAttackBurst(
 
   const newAlerts: SecurityAlert[] = [
     {
-      alert_id: `al-sim-${shortHash(nowMs + 3)}`,
+      alert_id: `al-atk-${shortHash(nowMs + 3)}`,
       event_id: evModbusId,
       tenant_id: tenantId,
       severity: 'CRITICAL',
       rule_id: 'CORR-USB-YARAX-MODBUS-01',
       mitre_ics: 'T0847 -> T0855',
       description: wanOnline
-        ? 'LIVE SIMULATION: Full USB -> YARA-X -> Modbus Write Burst kill-chain correlated at exact current timestamp'
+        ? 'Kill-Chain Correlated: USB attach -> YARA-X malware match -> Unauthorized Modbus RTU write burst'
         : 'OFFLINE DETECTION: Detected locally while WAN is down and preserved in SQLite WAL for central sync',
       created_at: new Date(nowMs).toISOString(),
     },
@@ -716,7 +716,7 @@ export function createSimulatedAttackBurst(
 
   const incident: CorrelatedIncident = {
     incident_id: `INC-${shortHash(nowMs + 505).slice(0, 6).toUpperCase()}`,
-    title: 'LIVE DEMO: USB Malware Execution -> Modbus RTU Write Burst',
+    title: 'USB Malware Execution -> Unauthorized Modbus RTU Write Burst',
     site_name: preset.siteName,
     risk_score: 96,
     severity: 'CRITICAL',
