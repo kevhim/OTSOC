@@ -13,7 +13,8 @@ Events are the primary data structure for the OT SOC pipeline.
   - Gaps are allowed.
   - Gaps are observable telemetry-gap indicators.
   - `seq_no` is for ordering/gap detection, not deduplication.
-- **Identity Distinctions**:
+- **device_id & stream_generation_id semantics (Phase 4 Slice 1)**:
+  - `device_id` and `stream_generation_id` (UUID) are optional on wire ONLY as a matched pair: either both omitted (legacy `LEGACY_UNATTRIBUTED` events, never collapsed into one shared generation) or both present with non-nil UUID `stream_generation_id` and `seq_no >= 1` (`ATTESTED_STREAM`, unique on `(device_id, stream_generation_id, seq_no)` centrally).
   - `tenant`: The overarching customer/organization.
   - `site`: A physical location or logical grouping within a tenant.
   - `asset`: The specific OT machinery or endpoint being monitored.
