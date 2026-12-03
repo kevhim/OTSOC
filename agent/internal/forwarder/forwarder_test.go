@@ -372,3 +372,40 @@ func TestForwarder_Accounting(t *testing.T) {
 		t.Errorf("expected 1 retry, got %d", acc.RetryTotal)
 	}
 }
+
+func TestForwarder_409Conflict_MovesToDLQWithoutRetrying(t *testing.T) {
+	store := &MockStorage{
+		events: []*events.CanonicalEvent{
+			{
+				EventID:            "ev-409",
+				TenantID:           "tenant-1",
+				DeviceID:           "dev-1",
+				StreamGenerationID: "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+				SeqNo:              7,
+			},
+		},
+	}
+	f := NewForwarder("http://example.invalid", "tenant-1", store)
+	f.httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(req.Body)
+		if !strings.Contains(string(body), `"stream_generation_id":"6ba7b810-9dad-41d1-80b4-00c04fd430c8"`) {
+			t.Errorf("forwarded payload missing stream_generation_id: %s", string(body))
+		}
+		return &http.Response{
+			StatusCode: http.StatusConflict,
+			Body:       io.NopCloser(strings.NewReader("STREAM_GENERATION_CONFLICT")),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	f.processPending(context.Background())
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.dlq) != 1 || store.dlq[0] != "ev-409" {
+		t.Fatalf("expected conflicting event moved to DLQ on HTTP 409, dlq=%v", store.dlq)
+	}
+	if len(store.failed) != 0 || len(store.removed) != 0 {
+		t.Fatalf("expected 0 retries/removals on HTTP 409 conflict, failed=%v removed=%v", store.failed, store.removed)
+	}
+}

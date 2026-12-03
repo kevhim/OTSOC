@@ -481,4 +481,42 @@ func TestInspectDurableStorage(t *testing.T) {
 	if snap.PrunedEventsTotal != nil {
 		t.Fatalf("expected PrunedEventsTotal to be nil (unsupported), got %v", snap.PrunedEventsTotal)
 	}
+	if snap.SequenceLedgerRows != nil || snap.SequenceWatermarkBlocked != nil {
+		t.Fatalf("expected nil sequence ledger snapshot fields when tables absent, got %+v", snap)
+	}
+}
+
+func TestInspectDurableStorage_SequenceLedgerBlockage(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_seq_inspect.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	_, err = db.Exec(`
+		CREATE TABLE events (event_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, seq_no INTEGER NOT NULL, severity TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL);
+		CREATE TABLE dead_letter_queue (event_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, seq_no INTEGER NOT NULL, payload TEXT NOT NULL, failure_type TEXT NOT NULL, failure_reason TEXT NOT NULL);
+		CREATE TABLE detection_status_watermarks (device_id TEXT NOT NULL, stream_generation_id TEXT NOT NULL, contiguous_prefix_seq INTEGER NOT NULL, scanned_total INTEGER NOT NULL, pruned_unscanned_total INTEGER NOT NULL, non_scannable_total INTEGER NOT NULL, PRIMARY KEY (device_id, stream_generation_id));
+		CREATE TABLE detection_sequence_states (device_id TEXT NOT NULL, stream_generation_id TEXT NOT NULL, seq_no INTEGER NOT NULL, tenant_id TEXT NOT NULL, source_event_id TEXT NOT NULL, disposition TEXT NOT NULL, scan_status TEXT NOT NULL, PRIMARY KEY (device_id, stream_generation_id, seq_no));
+		CREATE TABLE detection_sequence_gaps (device_id TEXT NOT NULL, stream_generation_id TEXT NOT NULL, seq_start INTEGER NOT NULL, seq_end INTEGER NOT NULL, disposition TEXT NOT NULL, PRIMARY KEY (device_id, stream_generation_id, seq_start));
+		INSERT INTO detection_status_watermarks VALUES ('dev-1', 'gen-1', 1, 1, 0, 0);
+		INSERT INTO detection_sequence_states VALUES
+			('dev-1', 'gen-1', 2, 't1', 'e2', 'PENDING_SCAN', ''),
+			('dev-1', 'gen-1', 3, 't1', 'e3', 'SCANNED', 'COMPLETE_NO_FINDINGS'),
+			('dev-1', 'gen-1', 4, 't1', 'e4', 'NON_SCANNABLE', '');
+		INSERT INTO detection_sequence_gaps VALUES ('dev-legacy', 'gen-legacy', 5, 104, 'LEGACY_UNRESOLVED');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap := InspectDurableStorage(db, nil)
+	if snap.SequenceLedgerRows == nil || *snap.SequenceLedgerRows != 3 ||
+		snap.SequencePendingScanRows == nil || *snap.SequencePendingScanRows != 1 ||
+		snap.SequenceOutOfPrefixBlocked == nil || *snap.SequenceOutOfPrefixBlocked != 2 ||
+		snap.SequenceLegacyGapSequences == nil || *snap.SequenceLegacyGapSequences != 100 ||
+		snap.SequenceWatermarkBlocked == nil || !*snap.SequenceWatermarkBlocked {
+		t.Fatalf("unexpected sequence ledger inspection snapshot: %+v", snap)
+	}
 }

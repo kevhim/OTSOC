@@ -79,7 +79,11 @@ func main() {
 	if deviceID == "" {
 		log.Fatalf("Failed to establish authoritative device identity from storage")
 	}
-	log.Printf("Device Identity: %s", deviceID)
+	streamGenID := db.GetStreamGenerationID()
+	if streamGenID == "" {
+		log.Fatalf("Failed to establish authoritative stream generation identity from storage")
+	}
+	log.Printf("Device Identity: %s (stream_generation_id=%s)", deviceID, streamGenID)
 
 	var initialPendingEvents *uint64
 	if rawDB := db.GetDB(); rawDB != nil {
@@ -114,6 +118,9 @@ func main() {
 
 	// 5. Instrumented Event Queue & Detection Core
 	eventQ := eventqueue.New(200)
+	queueLossBridge := storage.NewExternalLossBridge(db, agentDBPath+".queue_loss_unrecorded.json")
+	queueLossBridge.Start(ctx)
+	eventQ.SetExternalLossSink(queueLossBridge)
 
 	// Phase 3 & 4 Detection Core (Active Deterministic Rules + Optional Dynamic YARA-X Rules)
 	activeRules := []detection.Rule{
@@ -145,8 +152,12 @@ func main() {
 		TenantID: cfg.TenantID,
 		SiteID:   cfg.SiteID,
 		AssetID:  deviceID,
+		DeviceID: deviceID,
 		OnCommitted: func(ctx context.Context, ev *events.CanonicalEvent) {
-			detEngine.Evaluate(ctx, ev)
+			res := detEngine.Evaluate(ctx, ev)
+			if res != nil && res.IsFailed() {
+				log.Printf("[Detection Warning] Detection evaluation reported FAILED status for committed event %s (errors: %v)", ev.EventID, res.Errors)
+			}
 			fwd.Wakeup()
 		},
 	})
@@ -260,12 +271,14 @@ func main() {
 	_ = coordinator
 
 	procCol := process.NewCollector(cfg)
+	procCol.SetExternalLossSink(queueLossBridge)
 	log.Println("Starting Process Collector...")
 	if err := procCol.Start(ctx, eventQ.In()); err != nil {
 		log.Fatalf("Process collector failed to start: %v", err)
 	}
 
 	fsCol := filesystem.NewCollector(cfg)
+	fsCol.SetExternalLossSink(queueLossBridge)
 	adaptationMgr.Register(fsCol)
 	log.Println("Starting Filesystem Collector...")
 	if err := fsCol.Start(ctx, eventQ.In()); err != nil {
@@ -273,6 +286,7 @@ func main() {
 	}
 
 	invCol := inventory.NewCollector(cfg)
+	invCol.SetExternalLossSink(queueLossBridge)
 	adaptationMgr.Register(invCol)
 	log.Println("Starting Inventory Collector...")
 	if err := invCol.Start(ctx, eventQ.In()); err != nil {
@@ -280,20 +294,23 @@ func main() {
 	}
 
 	netCol := network.NewCollector(cfg)
+	netCol.SetExternalLossSink(queueLossBridge)
 	log.Println("Starting Network Collector...")
 	if err := netCol.Start(ctx, eventQ.In()); err != nil {
 		log.Fatalf("Network collector failed to start: %v", err)
 	}
 
 	usbCol := usb.NewCollector(cfg)
+	usbCol.SetExternalLossSink(queueLossBridge)
 	log.Println("Starting USB Collector...")
 	if err := usbCol.Start(ctx, eventQ.In()); err != nil {
 		log.Fatalf("USB collector failed to start: %v", err)
 	}
 
-	// 7. Health Manager (from previous phase)
+	// 7. Health Manager (from previous phase) & Storage Pressure Signal Wiring
 	healthCh := make(chan *health.Signal, 100)
 	healthMgr := health.NewManager(deviceID, cfg.TenantID, cfg.SiteID, healthCh)
+	db.SetHealthNotifier(healthMgr)
 	go func() {
 		if err := healthMgr.Start(ctx); err != nil {
 			log.Printf("Health manager stopped with error: %v", err)
@@ -316,7 +333,11 @@ func main() {
 				if !ok {
 					return
 				}
-				log.Printf("Internal pipeline received health signal: Type=%s", sig.Type)
+				if sig.State != "" || sig.Message != "" {
+					log.Printf("Internal pipeline received health signal: Type=%s State=%s Message=%s", sig.Type, sig.State, sig.Message)
+				} else {
+					log.Printf("Internal pipeline received health signal: Type=%s", sig.Type)
+				}
 			}
 		}
 	}()
@@ -333,13 +354,18 @@ func main() {
 	}
 
 	shutdownErr := resourcereport.ExecuteShutdown(resourcereport.ShutdownParams{
-		Context:              ctx,
-		ShutdownCoord:        shutdownCoord,
-		Collectors:           collectors,
-		EventQueue:           eventQ,
-		IngestWait:           &ingestWg,
-		Forwarder:            fwd,
-		MeasureJoin:          measureJoin,
+		Context:       ctx,
+		ShutdownCoord: shutdownCoord,
+		Collectors:    collectors,
+		EventQueue:    eventQ,
+		IngestWait:    &ingestWg,
+		Forwarder:     fwd,
+		MeasureJoin:   measureJoin,
+		PreStorageCloseFlush: func(flushCtx context.Context) error {
+			c, cancelFlush := context.WithTimeout(flushCtx, 5*time.Second)
+			defer cancelFlush()
+			return queueLossBridge.CloseAndFlush(c)
+		},
 		Storage:              db,
 		RawDB:                db.GetDB(),
 		InitialPendingEvents: initialPendingEvents,

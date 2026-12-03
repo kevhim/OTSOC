@@ -65,13 +65,19 @@ type Sample struct {
 // DurableStorageSnapshot records durable database row counts inspected prior to database close.
 // Distinguishes source telemetry from derived detection findings, pending events, DLQ, and backlog.
 type DurableStorageSnapshot struct {
-	InitialBacklogPendingEvents *uint64 `json:"initial_backlog_pending_events,omitempty"`
-	DurablePendingEvents        *uint64 `json:"durable_pending_events"`
-	DurableDLQEvents            *uint64 `json:"durable_dlq_events"`
-	DurableTotalEvents          *uint64 `json:"durable_total_events"`
-	SourceTelemetryEvents       *uint64 `json:"source_telemetry_events"`
-	DerivedFindingsEvents       *uint64 `json:"derived_findings_events"`
-	PrunedEventsTotal           *uint64 `json:"pruned_events_total"` // kept null (retention pruning not active in Phase 4)
+	InitialBacklogPendingEvents  *uint64 `json:"initial_backlog_pending_events,omitempty"`
+	DurablePendingEvents         *uint64 `json:"durable_pending_events"`
+	DurableDLQEvents             *uint64 `json:"durable_dlq_events"`
+	DurableTotalEvents           *uint64 `json:"durable_total_events"`
+	SourceTelemetryEvents        *uint64 `json:"source_telemetry_events"`
+	DerivedFindingsEvents        *uint64 `json:"derived_findings_events"`
+	PrunedEventsTotal            *uint64 `json:"pruned_events_total"` // kept null (retention pruning not active in Phase 4)
+	SequenceLedgerRows           *uint64 `json:"sequence_ledger_rows,omitempty"`
+	SequencePendingScanRows      *uint64 `json:"sequence_pending_scan_rows,omitempty"`
+	SequenceOutOfPrefixBlocked   *uint64 `json:"sequence_out_of_prefix_blocked,omitempty"`
+	SequenceLegacyUnresolvedRows *uint64 `json:"sequence_legacy_unresolved_rows,omitempty"`
+	SequenceLegacyGapSequences   *uint64 `json:"sequence_legacy_gap_sequences,omitempty"`
+	SequenceWatermarkBlocked     *bool   `json:"sequence_watermark_blocked,omitempty"`
 }
 
 // IngestionOutcomeSummary records the durability boundary outcomes of the local ingestion engine.
@@ -204,6 +210,40 @@ func InspectDurableStorage(db *sql.DB, initialBacklog *uint64) DurableStorageSna
 		snap.SourceTelemetryEvents = &sourceCount
 	} else {
 		log.Printf("ERROR: [Storage Inspection] failed to query source telemetry: %v", err)
+	}
+
+	var ledgerTableCount int
+	if err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM sqlite_master
+		WHERE type = 'table' AND name IN ('detection_sequence_states', 'detection_sequence_gaps', 'detection_status_watermarks')
+	`).Scan(&ledgerTableCount); err == nil && ledgerTableCount == 3 {
+		var totalRows, pendingRows, unresolvedRows, outOfPrefixBlocked, legacyGapSeqs uint64
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM detection_sequence_states").Scan(&totalRows); err == nil {
+			snap.SequenceLedgerRows = &totalRows
+		}
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM detection_sequence_states WHERE disposition = 'PENDING_SCAN'").Scan(&pendingRows); err == nil {
+			snap.SequencePendingScanRows = &pendingRows
+		}
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM detection_sequence_states WHERE disposition = 'LEGACY_UNRESOLVED'").Scan(&unresolvedRows); err == nil {
+			snap.SequenceLegacyUnresolvedRows = &unresolvedRows
+		}
+		if err := db.QueryRowContext(ctx, "SELECT COALESCE(SUM(seq_end - seq_start + 1), 0) FROM detection_sequence_gaps").Scan(&legacyGapSeqs); err == nil {
+			snap.SequenceLegacyGapSequences = &legacyGapSeqs
+		}
+		if err := db.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM detection_sequence_states s
+			JOIN detection_status_watermarks w
+			  ON w.device_id = s.device_id AND w.stream_generation_id = s.stream_generation_id
+			WHERE s.seq_no > w.contiguous_prefix_seq
+			  AND s.disposition IN ('SCANNED', 'PRUNED_UNSCANNED', 'NON_SCANNABLE')
+		`).Scan(&outOfPrefixBlocked); err == nil {
+			snap.SequenceOutOfPrefixBlocked = &outOfPrefixBlocked
+		}
+		blocked := (snap.SequenceOutOfPrefixBlocked != nil && *snap.SequenceOutOfPrefixBlocked > 0) ||
+			(snap.SequenceLegacyUnresolvedRows != nil && *snap.SequenceLegacyUnresolvedRows > 0) ||
+			(snap.SequenceLegacyGapSequences != nil && *snap.SequenceLegacyGapSequences > 0)
+		snap.SequenceWatermarkBlocked = &blocked
 	}
 
 	return snap

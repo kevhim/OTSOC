@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"redcyberfox/agent/internal/governor"
+	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
 )
 
@@ -62,6 +63,7 @@ type EventQueue struct {
 	adapterWaiting     bool
 	adapterHeldEvent   *events.CanonicalEvent
 	adapterBlockedHook func(ev *events.CanonicalEvent)
+	lossSink           interfaces.ExternalLossSink
 
 	inCh      chan *events.CanonicalEvent
 	outCh     chan *events.CanonicalEvent
@@ -153,7 +155,9 @@ func (q *EventQueue) Enqueue(ctx context.Context, ev *events.CanonicalEvent) err
 
 	// Queue is full or prior waiters exist: verify waiter queue memory bound
 	if len(q.waiters) >= q.maxWaiters {
+		sink := q.lossSink
 		q.mu.Unlock()
+		reportQueueDrop(sink, ev, "eventqueue_at_capacity")
 		return ErrQueueAtCapacity
 	}
 
@@ -199,9 +203,9 @@ func (q *EventQueue) TryEnqueue(ev *events.CanonicalEvent) (bool, error) {
 		return true, nil
 	}
 	q.mu.Lock()
-	defer q.mu.Unlock()
 
 	if q.closed || q.closing {
+		q.mu.Unlock()
 		return false, ErrQueueClosed
 	}
 	if q.count < q.capacity && len(q.waiters) == 0 {
@@ -219,9 +223,43 @@ func (q *EventQueue) TryEnqueue(ev *events.CanonicalEvent) (bool, error) {
 		if wasEmpty {
 			q.notEmpty.Signal()
 		}
+		q.mu.Unlock()
 		return true, nil
 	}
+	sink := q.lossSink
+	q.mu.Unlock()
+	reportQueueDrop(sink, ev, "eventqueue_try_enqueue_full")
 	return false, nil
+}
+
+// SetExternalLossSink attaches a non-blocking external loss recorder invoked strictly after q.mu is released.
+func (q *EventQueue) SetExternalLossSink(sink interfaces.ExternalLossSink) {
+	q.mu.Lock()
+	q.lossSink = sink
+	q.mu.Unlock()
+}
+
+func reportQueueDrop(sink interfaces.ExternalLossSink, ev *events.CanonicalEvent, reason string) {
+	if sink == nil || ev == nil {
+		return
+	}
+	src := ev.Source
+	if src == "" {
+		src = "eventqueue"
+	}
+	sev := ev.Severity
+	if sev == "" {
+		sev = "INFO"
+	}
+	sink.ReportExternalDrop(interfaces.ExternalLossRecord{
+		TenantID:   ev.TenantID,
+		Source:     src,
+		Severity:   sev,
+		LossKind:   "EXTERNAL_QUEUE_DROP",
+		EventID:    ev.EventID,
+		LossReason: reason,
+		Count:      1,
+	})
 }
 
 // Close gracefully stops accepting new events into the queue by closing In.

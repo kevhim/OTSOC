@@ -2,10 +2,12 @@ package usb
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"redcyberfox/agent/internal/config"
+	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
 )
 
@@ -171,5 +173,40 @@ func TestParseDevicePath(t *testing.T) {
 			t.Errorf("parseDevicePath(%q) = (%q, %q, %q), want (%q, %q, %q)",
 				tt.path, v, p, s, tt.wantVid, tt.wantPid, tt.wantSerial)
 		}
+	}
+}
+
+type usbLossSpy struct {
+	mu   sync.Mutex
+	recs []interfaces.ExternalLossRecord
+}
+
+func (s *usbLossSpy) ReportExternalDrop(rec interfaces.ExternalLossRecord) {
+	s.mu.Lock()
+	s.recs = append(s.recs, rec)
+	s.mu.Unlock()
+}
+
+func TestUSBCollector_ShutdownDiscardReportsExternalLoss(t *testing.T) {
+	col := NewCollector(&config.Config{TenantID: "tenant-usb", SiteID: "s1"})
+	spy := &usbLossSpy{}
+	col.SetExternalLossSink(spy)
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	unbuffered := make(chan *events.CanonicalEvent)
+	col.emitEvent(cancelCtx, unbuffered, USBEvent{
+		Action:     "USB_INSERT",
+		VendorID:   "1234",
+		ProductID:  "5678",
+		OccurredAt: time.Now().UTC(),
+	})
+
+	spy.mu.Lock()
+	got := append([]interfaces.ExternalLossRecord(nil), spy.recs...)
+	spy.mu.Unlock()
+	if len(got) != 1 || got[0].LossKind != "EXTERNAL_QUEUE_DROP" || got[0].LossReason != "collector_shutdown_channel_discard" ||
+		got[0].TenantID != "tenant-usb" || got[0].Source != "usb_collector" || got[0].EventID == "" {
+		t.Fatalf("expected usb shutdown discard reported as EXTERNAL_QUEUE_DROP, got %+v", got)
 	}
 }

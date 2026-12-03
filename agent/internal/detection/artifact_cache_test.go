@@ -1,7 +1,10 @@
 package detection
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,10 +45,11 @@ func TestArtifactCache_BasicCachingAndHits(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	tenantID := "tenant-test-01"
 	eventID := "evt-1234-abcd"
 
 	// 1. First retrieval -> disk read
-	data1, err := GetArtifactBytes(eventID, filePath)
+	data1, err := GetArtifactBytes(tenantID, eventID, filePath)
 	if err != nil {
 		t.Fatalf("unexpected error on first read: %v", err)
 	}
@@ -58,8 +62,8 @@ func TestArtifactCache_BasicCachingAndHits(t *testing.T) {
 		t.Fatalf("expected reads=1, hits=0, got reads=%d, hits=%d", reads, hits)
 	}
 
-	// 2. Second retrieval with same eventID -> cache hit, 0 disk reads
-	data2, err := GetArtifactBytes(eventID, filePath)
+	// 2. Second retrieval with same tenantID and eventID -> cache hit, 0 disk reads
+	data2, err := GetArtifactBytes(tenantID, eventID, filePath)
 	if err != nil {
 		t.Fatalf("unexpected error on second read: %v", err)
 	}
@@ -72,11 +76,11 @@ func TestArtifactCache_BasicCachingAndHits(t *testing.T) {
 		t.Fatalf("expected reads=1, hits=1, got reads=%d, hits=%d", reads, hits)
 	}
 
-	// 3. Clear cache for eventID
-	ClearArtifactCache(eventID)
+	// 3. Clear cache for tenantID and eventID
+	ClearArtifactCache(tenantID, eventID)
 
 	// 4. Third retrieval after clear -> disk read
-	data3, err := GetArtifactBytes(eventID, filePath)
+	data3, err := GetArtifactBytes(tenantID, eventID, filePath)
 	if err != nil {
 		t.Fatalf("unexpected error on third read: %v", err)
 	}
@@ -95,15 +99,15 @@ func TestArtifactCache_EmptyPathAndOversizedFile(t *testing.T) {
 	defer ResetArtifactCache()
 
 	// Empty path error
-	_, err := GetArtifactBytes("evt-1", "")
+	_, err := GetArtifactBytes("tenant-1", "evt-1", "")
 	if err == nil || !strings.Contains(err.Error(), "empty artifact path") {
 		t.Fatalf("expected empty artifact path error, got: %v", err)
 	}
 
 	// Nonexistent path
-	_, err = GetArtifactBytes("evt-1", "nonexistent/file/path/here.bin")
-	if err == nil || !strings.Contains(err.Error(), "failed to stat artifact") {
-		t.Fatalf("expected stat error for missing file, got: %v", err)
+	_, err = GetArtifactBytes("tenant-1", "evt-1", "nonexistent/file/path/here.bin")
+	if err == nil || !strings.Contains(err.Error(), "failed to open artifact") || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected open/not-exist error for missing file, got: %v", err)
 	}
 
 	// Oversized file (> 50 MB)
@@ -119,7 +123,7 @@ func TestArtifactCache_EmptyPathAndOversizedFile(t *testing.T) {
 	}
 	f.Close()
 
-	_, err = GetArtifactBytes("evt-1", oversizedPath)
+	_, err = GetArtifactBytes("tenant-1", "evt-1", oversizedPath)
 	if err == nil || !strings.Contains(err.Error(), "oversized artifact") {
 		t.Fatalf("expected oversized artifact error, got: %v", err)
 	}
@@ -169,5 +173,160 @@ func TestEngine_CumulativeScanBudgetInterruption(t *testing.T) {
 	}
 	if len(store.stored) == 0 {
 		t.Fatalf("expected at least 1 rule to have executed and produced a finding")
+	}
+}
+
+type mockArtifactFileInfo struct {
+	name    string
+	size    int64
+	mode    os.FileMode
+	modTime time.Time
+}
+
+func (m mockArtifactFileInfo) Name() string       { return m.name }
+func (m mockArtifactFileInfo) Size() int64        { return m.size }
+func (m mockArtifactFileInfo) Mode() os.FileMode  { return m.mode }
+func (m mockArtifactFileInfo) ModTime() time.Time { return m.modTime }
+func (m mockArtifactFileInfo) IsDir() bool        { return m.mode.IsDir() }
+func (m mockArtifactFileInfo) Sys() interface{}   { return nil }
+
+type scriptedArtifactReader struct {
+	io.Reader
+	stats []mockArtifactFileInfo
+	idx   int
+}
+
+func (s *scriptedArtifactReader) Stat() (os.FileInfo, error) {
+	if s.idx >= len(s.stats) {
+		return s.stats[len(s.stats)-1], nil
+	}
+	info := s.stats[s.idx]
+	s.idx++
+	return info, nil
+}
+
+func TestArtifactCache_EmptyArtifact_AndCacheHit(t *testing.T) {
+	ResetArtifactCache()
+	defer ResetArtifactCache()
+
+	emptyPath := filepath.Join(t.TempDir(), "empty.bin")
+	if err := os.WriteFile(emptyPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	data1, err := GetArtifactBytes("tenant-empty", "evt-empty-1", emptyPath)
+	if err != nil {
+		t.Fatalf("unexpected error reading empty artifact: %v", err)
+	}
+	if len(data1) != 0 {
+		t.Fatalf("expected 0 bytes, got %d", len(data1))
+	}
+
+	data2, err := GetArtifactBytes("tenant-empty", "evt-empty-1", emptyPath)
+	if err != nil {
+		t.Fatalf("unexpected error on second empty read: %v", err)
+	}
+	if len(data2) != 0 {
+		t.Fatalf("expected 0 bytes on cache hit, got %d", len(data2))
+	}
+
+	reads, hits := ArtifactCacheStats()
+	if reads != 1 || hits != 1 {
+		t.Fatalf("expected reads=1, hits=1 for empty artifact, got reads=%d, hits=%d", reads, hits)
+	}
+}
+
+func TestArtifactCache_IncompleteAndConcurrentModificationRejected(t *testing.T) {
+	now := time.Now().UTC()
+
+	t.Run("shorter than expected unexpected EOF", func(t *testing.T) {
+		r := &scriptedArtifactReader{
+			Reader: bytes.NewReader([]byte("partial-data")),
+			stats: []mockArtifactFileInfo{
+				{name: "trunc.bin", size: 64, mode: 0600, modTime: now},
+			},
+		}
+		data, err := readBoundedArtifact("trunc.bin", r)
+		if err == nil || !strings.Contains(err.Error(), "incomplete artifact read") {
+			t.Fatalf("expected incomplete artifact read error, got data=%v err=%v", data, err)
+		}
+		if data != nil {
+			t.Fatalf("expected nil data on incomplete read, got %d bytes", len(data))
+		}
+	})
+
+	t.Run("zero bytes read when descriptor reports non-zero size", func(t *testing.T) {
+		r := &scriptedArtifactReader{
+			Reader: bytes.NewReader(nil),
+			stats: []mockArtifactFileInfo{
+				{name: "zero-eof.bin", size: 16, mode: 0600, modTime: now},
+			},
+		}
+		data, err := readBoundedArtifact("zero-eof.bin", r)
+		if err == nil || !strings.Contains(err.Error(), "incomplete artifact read") {
+			t.Fatalf("expected incomplete artifact read error on immediate EOF, got data=%v err=%v", data, err)
+		}
+	})
+
+	t.Run("grows beyond MaxArtifactSizeBytes during read", func(t *testing.T) {
+		oversizedStream := make([]byte, MaxArtifactSizeBytes+1)
+		r := &scriptedArtifactReader{
+			Reader: bytes.NewReader(oversizedStream),
+			stats: []mockArtifactFileInfo{
+				{name: "growing.bin", size: MaxArtifactSizeBytes, mode: 0600, modTime: now},
+			},
+		}
+		data, err := readBoundedArtifact("growing.bin", r)
+		if err == nil || !strings.Contains(err.Error(), "oversized artifact detected during read") {
+			t.Fatalf("expected oversized artifact detected during read error, got data=%v err=%v", len(data), err)
+		}
+	})
+
+	t.Run("concurrent metadata change detected post-read", func(t *testing.T) {
+		payload := []byte("0123456789abcdef")
+		r := &scriptedArtifactReader{
+			Reader: bytes.NewReader(payload),
+			stats: []mockArtifactFileInfo{
+				{name: "mutated.bin", size: int64(len(payload)), mode: 0600, modTime: now},
+				{name: "mutated.bin", size: int64(len(payload)), mode: 0600, modTime: now.Add(time.Second)},
+			},
+		}
+		data, err := readBoundedArtifact("mutated.bin", r)
+		if err == nil || !strings.Contains(err.Error(), "modified concurrently") {
+			t.Fatalf("expected concurrent modification error, got data=%v err=%v", data, err)
+		}
+	})
+}
+
+func TestArtifactCache_ReadFailureDoesNotCreateCacheEntry(t *testing.T) {
+	ResetArtifactCache()
+	defer ResetArtifactCache()
+
+	tenantID := "tenant-fail-cache"
+	eventID := "evt-fail-cache-1"
+	dirPath := t.TempDir()
+
+	// Directory is not a regular file -> fails readBoundedArtifact
+	if _, err := GetArtifactBytes(tenantID, eventID, dirPath); err == nil {
+		t.Fatalf("expected directory read failure")
+	}
+
+	// Missing file -> fails openAndReadArtifact
+	if _, err := GetArtifactBytes(tenantID, eventID, filepath.Join(dirPath, "missing.bin")); err == nil {
+		t.Fatalf("expected missing file read failure")
+	}
+
+	reads, hits := ArtifactCacheStats()
+	if reads != 0 || hits != 0 {
+		t.Fatalf("expected 0 reads and 0 hits after failures, got reads=%d hits=%d", reads, hits)
+	}
+
+	globalArtifactCache.mu.Lock()
+	_, exists := globalArtifactCache.entries[artifactCacheKey{tenantID: tenantID, eventID: eventID}]
+	count := len(globalArtifactCache.entries)
+	globalArtifactCache.mu.Unlock()
+
+	if exists || count != 0 {
+		t.Fatalf("expected no cache entries after failed reads, exists=%v count=%d", exists, count)
 	}
 }

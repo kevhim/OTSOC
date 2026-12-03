@@ -14,6 +14,7 @@ import (
 
 	"redcyberfox/agent/internal/config"
 	"redcyberfox/agent/internal/governor"
+	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
 )
 
@@ -28,6 +29,37 @@ type Collector struct {
 
 	resourceState atomic.Pointer[string]
 	skippedCycles atomic.Uint64
+	lossSinkMu    sync.RWMutex
+	lossSink      interfaces.ExternalLossSink
+}
+
+// SetExternalLossSink attaches a non-blocking external loss sink for resource-governor throttled snapshot skips.
+func (c *Collector) SetExternalLossSink(sink interfaces.ExternalLossSink) {
+	c.lossSinkMu.Lock()
+	c.lossSink = sink
+	c.lossSinkMu.Unlock()
+}
+
+func (c *Collector) reportExternalLoss(lossKind, reason, eventID string) {
+	c.lossSinkMu.RLock()
+	sink := c.lossSink
+	c.lossSinkMu.RUnlock()
+	if sink == nil {
+		return
+	}
+	tenant := ""
+	if c.cfg != nil {
+		tenant = c.cfg.TenantID
+	}
+	sink.ReportExternalDrop(interfaces.ExternalLossRecord{
+		TenantID:   tenant,
+		Source:     "inventory_collector",
+		Severity:   "INFO",
+		LossKind:   lossKind,
+		EventID:    eventID,
+		LossReason: reason,
+		Count:      1,
+	})
 }
 
 // SetResourceState updates the operating resource state for this collector,
@@ -125,11 +157,13 @@ func (c *Collector) run(ctx context.Context, out chan<- *events.CanonicalEvent) 
 				state := c.GetResourceState()
 				if state == governor.StateEmergency {
 					c.skippedCycles.Add(1)
+					c.reportExternalLoss("COLLECTOR_THROTTLED", "governor_emergency_throttle", "")
 					continue
 				}
 				if state == governor.StateResourceSaver {
 					// In RESOURCE-SAVER mode, throttle periodic scanning (doubles effective interval)
 					if c.skippedCycles.Add(1)%2 == 1 {
+						c.reportExternalLoss("COLLECTOR_THROTTLED", "governor_resource_saver_throttle", "")
 						continue
 					}
 				}
@@ -146,6 +180,7 @@ func (c *Collector) takeSnapshot(ctx context.Context, out chan<- *events.Canonic
 	state := c.GetResourceState()
 	if state == governor.StateEmergency {
 		c.skippedCycles.Add(1)
+		c.reportExternalLoss("COLLECTOR_THROTTLED", "governor_emergency_throttle", "")
 		return
 	}
 
@@ -221,6 +256,7 @@ func (c *Collector) takeSnapshot(ctx context.Context, out chan<- *events.Canonic
 	case out <- ev:
 		return
 	case <-ctx.Done():
+		c.reportExternalLoss("EXTERNAL_QUEUE_DROP", "collector_shutdown_channel_discard", ev.EventID)
 		return
 	case <-timer.C:
 		// Blocking due to stalled pipeline.
@@ -228,6 +264,7 @@ func (c *Collector) takeSnapshot(ctx context.Context, out chan<- *events.Canonic
 		case out <- ev:
 			return
 		case <-ctx.Done():
+			c.reportExternalLoss("EXTERNAL_QUEUE_DROP", "collector_shutdown_channel_discard", ev.EventID)
 			return
 		}
 	}

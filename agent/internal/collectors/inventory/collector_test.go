@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"redcyberfox/agent/internal/config"
+	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
 )
 
@@ -163,5 +164,39 @@ func TestInventoryCollector_ResourceAdaptation(t *testing.T) {
 		}
 	default:
 		t.Fatal("expected snapshot to be emitted in NORMAL mode")
+	}
+}
+
+type invLossSpy struct {
+	recs []interfaces.ExternalLossRecord
+}
+
+func (s *invLossSpy) ReportExternalDrop(rec interfaces.ExternalLossRecord) {
+	s.recs = append(s.recs, rec)
+}
+
+func TestInventoryCollector_ExternalLossSinkThrottledDrops(t *testing.T) {
+	col := NewCollector(&config.Config{
+		TenantID:          "tenant-inv",
+		SiteID:            "site-1",
+		InventoryInterval: "15ms",
+	})
+	spy := &invLossSpy{}
+	col.SetExternalLossSink(spy)
+
+	out := make(chan *events.CanonicalEvent, 8)
+	col.SetResourceState("EMERGENCY")
+	col.takeSnapshot(context.Background(), out)
+	if len(spy.recs) != 1 || spy.recs[0].LossKind != "COLLECTOR_THROTTLED" || spy.recs[0].LossReason != "governor_emergency_throttle" {
+		t.Fatalf("expected COLLECTOR_THROTTLED for inventory EMERGENCY, got %+v", spy.recs)
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	col.SetResourceState("NORMAL")
+	unbuffered := make(chan *events.CanonicalEvent)
+	col.takeSnapshot(cancelCtx, unbuffered)
+	if len(spy.recs) != 2 || spy.recs[1].LossKind != "EXTERNAL_QUEUE_DROP" || spy.recs[1].LossReason != "collector_shutdown_channel_discard" || spy.recs[1].EventID == "" {
+		t.Fatalf("expected EXTERNAL_QUEUE_DROP on inventory shutdown channel discard, got %+v", spy.recs)
 	}
 }

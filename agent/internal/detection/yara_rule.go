@@ -3,6 +3,7 @@
 package detection
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -10,8 +11,13 @@ import (
 	"redcyberfox/pkg/events"
 )
 
-// PerRuleScanTimeout bounds scanner execution per individual rule evaluation.
-const PerRuleScanTimeout = 1 * time.Second
+// PerRuleScanTimeout sets a best-effort scanner timeout per individual rule evaluation.
+// YARA-X (github.com/VirusTotal/yara-x/go v1.20.0) rounds durations up to whole seconds
+// and checks timeouts against a coarse 1 Hz global heartbeat tick; this does not guarantee
+// a hard real-time execution deadline or a specific minimum execution floor. Setting 2s
+// avoids immediate aliasing onto a single 1s heartbeat tick under multi-rule cache workloads
+// while remaining below DefaultMaxCumulativeScanDuration (2.5s).
+const PerRuleScanTimeout = 2 * time.Second
 
 // YaraRule is a local detection rule that evaluates artifacts using YARA-X.
 //
@@ -112,11 +118,11 @@ func (r *YaraRule) Evaluate(ev *events.CanonicalEvent) (bool, error) {
 		return false, nil
 	}
 
-	return r.evaluateFile(ev.EventID, artifactPath)
+	return r.evaluateFile(ev.TenantID, ev.EventID, artifactPath)
 }
 
-func (r *YaraRule) evaluateFile(eventID, path string) (bool, error) {
-	data, err := GetArtifactBytes(eventID, path)
+func (r *YaraRule) evaluateFile(tenantID, eventID, path string) (bool, error) {
+	data, err := GetArtifactBytes(tenantID, eventID, path)
 	if err != nil {
 		return false, err
 	}
@@ -127,8 +133,7 @@ func (r *YaraRule) evaluateFile(eventID, path string) (bool, error) {
 
 	matches, err := scanner.Scan(data)
 	if err != nil {
-		// YARA evaluation failure
-		return false, fmt.Errorf("YARA-X evaluation failed on artifact %s: %w", path, err)
+		return false, mapYaraScanError(path, err)
 	}
 
 	// Any match yields a finding for this single rule
@@ -137,4 +142,11 @@ func (r *YaraRule) evaluateFile(eventID, path string) (bool, error) {
 	}
 
 	return false, nil
+}
+
+func mapYaraScanError(path string, err error) error {
+	if errors.Is(err, yara_x.ErrTimeout) {
+		return fmt.Errorf("%w: YARA-X scanner aborted on artifact %s: %w", ErrRuleScanTimeout, path, err)
+	}
+	return fmt.Errorf("YARA-X evaluation failed on artifact %s: %w", path, err)
 }

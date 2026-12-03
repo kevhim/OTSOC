@@ -4,11 +4,13 @@ package detection
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	yara_x "github.com/VirusTotal/yara-x/go"
 	"redcyberfox/pkg/events"
 )
 
@@ -328,5 +330,49 @@ rule test_mimikatz {
 	}
 	if finding.Category != "detection/finding" {
 		t.Errorf("Expected category 'detection/finding', got %s", finding.Category)
+	}
+}
+
+func TestYaraRule_PerRuleScanTimeoutInvariant(t *testing.T) {
+	// PerRuleScanTimeout sets a best-effort YARA-X scanner timeout (not a guaranteed hard execution
+	// deadline or guaranteed minimum floor). Setting 2s avoids coarse 1 Hz global heartbeat tick
+	// aliasing seen at 1s while remaining strictly below DefaultMaxCumulativeScanDuration.
+	if PerRuleScanTimeout != 2*time.Second {
+		t.Fatalf("expected best-effort PerRuleScanTimeout of 2s, got %v", PerRuleScanTimeout)
+	}
+	if PerRuleScanTimeout >= DefaultMaxCumulativeScanDuration {
+		t.Fatalf("PerRuleScanTimeout (%v) must remain strictly below DefaultMaxCumulativeScanDuration (%v)",
+			PerRuleScanTimeout, DefaultMaxCumulativeScanDuration)
+	}
+}
+
+func TestYaraRule_TypedTimeoutMapping(t *testing.T) {
+	mapped := mapYaraScanError("artifact.bin", yara_x.ErrTimeout)
+	if !errors.Is(mapped, ErrRuleScanTimeout) {
+		t.Fatalf("expected mapped yara_x.ErrTimeout to match ErrRuleScanTimeout, got: %v", mapped)
+	}
+	if !errors.Is(mapped, yara_x.ErrTimeout) {
+		t.Fatalf("expected mapped error to preserve yara_x.ErrTimeout identity, got: %v", mapped)
+	}
+
+	// Engine should classify mapped native yara_x.ErrTimeout as PARTIAL_SCAN_RULE_TIMEOUT
+	store := &mockStorage{}
+	engine := NewEngine(store, []Rule{
+		&callbackRule{
+			id: "YARA-TYPED-TIMEOUT",
+			fn: func(ev *events.CanonicalEvent) (bool, error) {
+				return false, mapped
+			},
+		},
+	})
+	res := engine.Evaluate(context.Background(), makeTestEvent("yara-typed-timeout-001"))
+	if res == nil || res.Status != StatusPartialRuleTimeout || res.RulesTimedOut != 1 {
+		t.Fatalf("expected PARTIAL_SCAN_RULE_TIMEOUT with RulesTimedOut=1, got %+v", res)
+	}
+
+	// Non-timeout YARA error whose string includes "timeout" must NOT map to ErrRuleScanTimeout
+	nonTimeout := mapYaraScanError("timeout.bin", errors.New("malformed rule metadata naming timeout"))
+	if errors.Is(nonTimeout, ErrRuleScanTimeout) {
+		t.Fatalf("non-timeout error should not wrap ErrRuleScanTimeout: %v", nonTimeout)
 	}
 }

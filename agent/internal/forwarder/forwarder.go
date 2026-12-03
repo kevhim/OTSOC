@@ -279,7 +279,7 @@ func (f *Forwarder) sendEvent(ctx context.Context, event *events.CanonicalEvent)
 		return
 	}
 
-	if resp.StatusCode == http.StatusBadRequest { // 400
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict { // 400 / 409
 		f.accMu.Lock()
 		f.dlqTotal++
 		f.accMu.Unlock()
@@ -287,8 +287,12 @@ func (f *Forwarder) sendEvent(ctx context.Context, event *events.CanonicalEvent)
 		if len(bodyStr) > 512 {
 			bodyStr = bodyStr[:512] + "...(truncated)"
 		}
-		if err := f.storage.MoveToDLQ(ctx, event, "http_400", bodyStr); err != nil {
-			log.Printf("CRITICAL: Failed to move event %s to DLQ after 400: %v", event.EventID, err)
+		failureType := "http_400"
+		if resp.StatusCode == http.StatusConflict {
+			failureType = "http_409_stream_conflict"
+		}
+		if err := f.storage.MoveToDLQ(ctx, event, failureType, bodyStr); err != nil {
+			log.Printf("CRITICAL: Failed to move event %s to DLQ after %d: %v", event.EventID, resp.StatusCode, err)
 		}
 		return
 	}

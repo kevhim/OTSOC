@@ -3,10 +3,12 @@ package network
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"redcyberfox/agent/internal/config"
+	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
 )
 
@@ -157,5 +159,41 @@ func TestNetworkCollector_ShutdownWhileBlocked(t *testing.T) {
 	case <-stopDone:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("Stop hung")
+	}
+}
+
+type netLossSpy struct {
+	mu   sync.Mutex
+	recs []interfaces.ExternalLossRecord
+}
+
+func (s *netLossSpy) ReportExternalDrop(rec interfaces.ExternalLossRecord) {
+	s.mu.Lock()
+	s.recs = append(s.recs, rec)
+	s.mu.Unlock()
+}
+
+func TestNetworkCollector_ShutdownDiscardReportsExternalLoss(t *testing.T) {
+	originalGetConns := getConnections
+	defer func() { getConnections = originalGetConns }()
+	getConnections = func() ([]Connection, []string, error) {
+		return []Connection{{Protocol: "TCP", SrcIP: "10.0.0.1", SrcPort: 502}}, nil, nil
+	}
+
+	col := NewCollector(&config.Config{TenantID: "tenant-net"})
+	spy := &netLossSpy{}
+	col.SetExternalLossSink(spy)
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	unbuffered := make(chan *events.CanonicalEvent)
+	col.takeSnapshot(cancelCtx, unbuffered)
+
+	spy.mu.Lock()
+	got := append([]interfaces.ExternalLossRecord(nil), spy.recs...)
+	spy.mu.Unlock()
+	if len(got) != 1 || got[0].LossKind != "EXTERNAL_QUEUE_DROP" || got[0].LossReason != "collector_shutdown_channel_discard" ||
+		got[0].TenantID != "tenant-net" || got[0].Source != "network_collector" || got[0].EventID == "" {
+		t.Fatalf("expected network shutdown discard reported as EXTERNAL_QUEUE_DROP, got %+v", got)
 	}
 }

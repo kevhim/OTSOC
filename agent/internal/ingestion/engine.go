@@ -61,6 +61,7 @@ type Config struct {
 	TenantID           string
 	SiteID             string
 	AssetID            string
+	DeviceID           string
 	RetryDelay         time.Duration
 	EmergencySpillPath string
 	OnCommitted        func(ctx context.Context, ev *events.CanonicalEvent)
@@ -163,6 +164,16 @@ func (e *Engine) enrich(ev *events.CanonicalEvent) {
 	}
 	if e.cfg.AssetID != "" && ev.AssetID == "" {
 		ev.AssetID = e.cfg.AssetID
+	}
+	if ev.DeviceID == "" {
+		if e.cfg.DeviceID != "" {
+			ev.DeviceID = e.cfg.DeviceID
+		} else if e.db != nil {
+			// Authoritative device identity only; never infer device_id from AssetID.
+			if devID := e.db.GetDeviceID(); devID != "" {
+				ev.DeviceID = devID
+			}
+		}
 	}
 }
 

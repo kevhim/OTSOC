@@ -3,6 +3,7 @@ package detection
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,10 +12,41 @@ import (
 
 // mockStorage implements a simple in-memory store for unit testing the detection engine.
 type mockStorage struct {
-	stored []*events.CanonicalEvent
+	mu           sync.Mutex
+	stored       []*events.CanonicalEvent
+	scanStatuses map[string]*ScanResult
+	recordErr    error
+}
+
+func (m *mockStorage) RecordScanStatus(ctx context.Context, res *ScanResult) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.recordErr != nil {
+		return m.recordErr
+	}
+	if m.scanStatuses == nil {
+		m.scanStatuses = make(map[string]*ScanResult)
+	}
+	m.scanStatuses[res.SourceEventID] = res
+	return nil
+}
+
+func (m *mockStorage) GetScanStatus(ctx context.Context, tenantID, sourceEventID string) (*ScanResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.scanStatuses == nil {
+		return nil, ErrScanStatusNotFound
+	}
+	res, ok := m.scanStatuses[sourceEventID]
+	if !ok {
+		return nil, ErrScanStatusNotFound
+	}
+	return res, nil
 }
 
 func (m *mockStorage) Store(ctx context.Context, ev *events.CanonicalEvent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.stored = append(m.stored, ev)
 	return nil
 }

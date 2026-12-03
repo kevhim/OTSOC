@@ -28,6 +28,11 @@ jobs:
         image: valkey/valkey:latest
         ports:
           - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
     steps:
       - uses: actions/checkout@v4
@@ -81,21 +86,75 @@ jobs:
           pkg-config --libs yara_x_capi
 
       - name: Go Vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          go vet -tags=yara_x ./...
 
-      - name: Go Test (Unit/Integration)
-        run: go test -v -skip=TestMigrations ./...
-
-      - name: Go Test Race (Integration/Detection)
-        run: go test -race -v ./agent/internal/integration/... ./agent/internal/detection/...
-
-      - name: Go Test Race (Governor)
-        run: go test -race -v -count=1 ./agent/internal/governor/...
-
-      - name: Go Test (Migration)
-        run: go test -v -run=TestMigrations ./server
+      - name: Go Test (Full Suite)
+        run: go test -count=1 -v ./...
         env:
           DATABASE_URL: "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable"
+          VALKEY_ADDR: "localhost:6379"
+
+      - name: Go Test (Native YARA-X Detection)
+        shell: bash
+        run: |
+          set -o pipefail
+          tmp_log="$(mktemp)"
+          trap 'rm -f "$tmp_log"' EXIT
+          go test -count=1 -v -tags=yara_x ./agent/internal/detection/... | tee "$tmp_log"
+          ! grep -qE '\[no tests to run\]|warning: no tests to run' "$tmp_log"
+          grep -q '^--- PASS:' "$tmp_log"
+
+      - name: Go Test (Native YARA-X Integration)
+        shell: bash
+        run: |
+          set -o pipefail
+          tmp_log="$(mktemp)"
+          trap 'rm -f "$tmp_log"' EXIT
+          go test -count=1 -v -tags=yara_x ./agent/internal/integration -run '^(TestWorkload_YaraX|TestYaraX_)' | tee "$tmp_log"
+          ! grep -qE '\[no tests to run\]|warning: no tests to run' "$tmp_log"
+          grep -q '^--- PASS:' "$tmp_log"
+
+      - name: Go Test Race (Native YARA-X Detection/Integration)
+        # TestPhase3_DetectionPipeline_Stress executes unskipped in Go Test (Full Suite); excluded under -race because 10,000 serial SQLite commits exceed 300s under TSan instrumentation.
+        run: go test -race -count=1 -v -timeout 600s -tags=yara_x -skip=TestPhase3_DetectionPipeline_Stress ./agent/internal/detection/... ./agent/internal/integration/...
+
+      - name: Go Test Race (Governor, EventQueue, Storage & Ingestion)
+        run: go test -race -count=1 -v -timeout 600s ./agent/internal/governor/... ./agent/internal/eventqueue/... ./agent/internal/storage/... ./agent/internal/ingestion/...
+
+      - name: Go Test (Migration)
+        shell: bash
+        run: |
+          set -o pipefail
+          tmp_log="$(mktemp)"
+          trap 'rm -f "$tmp_log"' EXIT
+          go test -count=1 -v -run='^TestMigrations$' ./server | tee "$tmp_log"
+          ! grep -qE '--- SKIP:|\[no tests to run\]' "$tmp_log"
+          grep -q '^--- PASS: TestMigrations' "$tmp_log"
+        env:
+          DATABASE_URL: "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable"
+
+      - name: Go Test (Live Conflict Quarantine & PEL Recovery)
+        shell: bash
+        run: |
+          set -o pipefail
+          tmp_log="$(mktemp)"
+          trap 'rm -f "$tmp_log"' EXIT
+          go test -count=1 -v -run='^TestRepository_StreamGeneration_IdempotencyConflictConcurrencyAndTenantIsolation$' ./server/internal/db | tee "$tmp_log"
+          ! grep -qE '--- SKIP:|\[no tests to run\]' "$tmp_log"
+          grep -q '^--- PASS: TestRepository_StreamGeneration_IdempotencyConflictConcurrencyAndTenantIsolation' "$tmp_log"
+          : > "$tmp_log"
+          go test -count=1 -v -run='^(TestAsyncConflictQuarantine_PostgresAndValkeyEndToEnd|TestConsumer_PELRecovery_|TestConsumerShutdown)' ./server/internal/queue | tee "$tmp_log"
+          ! grep -qE '--- SKIP:|\[no tests to run\]' "$tmp_log"
+          grep -q '^--- PASS: TestAsyncConflictQuarantine_PostgresAndValkeyEndToEnd' "$tmp_log"
+          grep -q '^--- PASS: TestConsumer_PELRecovery_SameWorkerWhileRunning' "$tmp_log"
+          grep -q '^--- PASS: TestConsumer_PELRecovery_RestartDifferentConsumerAfterQuarantineFailure' "$tmp_log"
+          grep -q '^--- PASS: TestConsumer_PELRecovery_CrashAfterQuarantineBeforeXAck_NoDuplicates' "$tmp_log"
+          grep -q '^--- PASS: TestConsumerShutdown' "$tmp_log"
+        env:
+          DATABASE_URL: "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable"
+          VALKEY_ADDR: "localhost:6379"
 
       - name: Apply DB Migrations
         run: |

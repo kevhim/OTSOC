@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
 )
 
@@ -27,6 +28,23 @@ type LifecycleEngine struct {
 	initialized bool
 	ready       chan struct{}
 	out         chan<- *events.CanonicalEvent
+	lossSinkMu  sync.RWMutex
+	lossSink    interfaces.ExternalLossSink
+	tenantID    string
+}
+
+// SetExternalLossSink attaches a lock-free external loss sink for shutdown channel discards.
+func (le *LifecycleEngine) SetExternalLossSink(sink interfaces.ExternalLossSink) {
+	le.lossSinkMu.Lock()
+	le.lossSink = sink
+	le.lossSinkMu.Unlock()
+}
+
+// SetTenantID sets optional tenant attribution used in shutdown loss reporting.
+func (le *LifecycleEngine) SetTenantID(tenantID string) {
+	le.lossSinkMu.Lock()
+	le.tenantID = tenantID
+	le.lossSinkMu.Unlock()
 }
 
 // NewLifecycleEngine creates a new process lifecycle state machine.
@@ -193,6 +211,21 @@ func (le *LifecycleEngine) emit(ctx context.Context, inst *Instance, action stri
 
 	select {
 	case <-ctx.Done():
+		le.lossSinkMu.RLock()
+		sink := le.lossSink
+		tenantID := le.tenantID
+		le.lossSinkMu.RUnlock()
+		if sink != nil {
+			sink.ReportExternalDrop(interfaces.ExternalLossRecord{
+				TenantID:   tenantID,
+				Source:     "process_collector",
+				Severity:   event.Severity,
+				LossKind:   "EXTERNAL_QUEUE_DROP",
+				EventID:    event.EventID,
+				LossReason: "collector_shutdown_channel_discard",
+				Count:      1,
+			})
+		}
 		return
 	case le.out <- event:
 		// Emitted to the in-process handoff channel

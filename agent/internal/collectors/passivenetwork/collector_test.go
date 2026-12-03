@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"redcyberfox/agent/internal/config"
+	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
 )
 
@@ -610,4 +611,38 @@ func TestSafety_NoActiveTransmissionCapability(t *testing.T) {
 	checkType(collectorType)
 	checkType(adapterType)
 	checkType(normalizerType)
+}
+
+type pnetLossSpy struct {
+	mu   sync.Mutex
+	recs []interfaces.ExternalLossRecord
+}
+
+func (s *pnetLossSpy) ReportExternalDrop(rec interfaces.ExternalLossRecord) {
+	s.mu.Lock()
+	s.recs = append(s.recs, rec)
+	s.mu.Unlock()
+}
+
+func TestCollector_ShutdownDiscardReportsExternalLoss(t *testing.T) {
+	srcMAC, _ := net.ParseMAC("00:11:22:33:44:55")
+	dstMAC, _ := net.ParseMAC("aa:bb:cc:dd:ee:ff")
+	packet := buildEthernetIPv4TCP(srcMAC, dstMAC, net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2"), 502, 502, nil)
+
+	col := NewCollector(minimalConfig(), NewReplayAdapter(nil))
+	spy := &pnetLossSpy{}
+	col.SetExternalLossSink(spy)
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	unbuffered := make(chan *events.CanonicalEvent)
+	col.processRaw(cancelCtx, RawObservation{Data: packet, Timestamp: time.Now().UTC(), Interface: "eth0"}, unbuffered)
+
+	spy.mu.Lock()
+	got := append([]interfaces.ExternalLossRecord(nil), spy.recs...)
+	spy.mu.Unlock()
+	if len(got) != 1 || got[0].LossKind != "EXTERNAL_QUEUE_DROP" || got[0].LossReason != "collector_shutdown_channel_discard" ||
+		got[0].TenantID != "test-tenant-1" || got[0].Source != "passive_network" || got[0].EventID == "" {
+		t.Fatalf("expected passive_network shutdown discard reported as EXTERNAL_QUEUE_DROP, got %+v", got)
+	}
 }

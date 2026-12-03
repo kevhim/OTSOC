@@ -11,6 +11,7 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	"redcyberfox/agent/internal/config"
+	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
 )
 
@@ -318,5 +319,48 @@ func TestFilesystemCollector_ResourceAdaptation(t *testing.T) {
 		}
 	default:
 		t.Fatal("expected FILE_CREATE to be emitted after recovery to NORMAL")
+	}
+}
+
+type fsLossSpy struct {
+	recs []interfaces.ExternalLossRecord
+}
+
+func (s *fsLossSpy) ReportExternalDrop(rec interfaces.ExternalLossRecord) {
+	s.recs = append(s.recs, rec)
+}
+
+func TestFilesystemCollector_ExternalLossSinkThrottledDrops(t *testing.T) {
+	col := NewCollector(&config.Config{TenantID: "tenant-fs", SiteID: "site-1"})
+	spy := &fsLossSpy{}
+	col.SetExternalLossSink(spy)
+
+	out := make(chan *events.CanonicalEvent, 4)
+	ctx := context.Background()
+
+	col.SetResourceState("RESOURCE-SAVER")
+	col.handleEvent(ctx, fsnotify.Event{Name: "a.log", Op: fsnotify.Write}, out)
+
+	col.SetResourceState("EMERGENCY")
+	col.handleEvent(ctx, fsnotify.Event{Name: "b.log", Op: fsnotify.Create}, out)
+
+	if len(spy.recs) != 2 {
+		t.Fatalf("expected 2 reported throttled drops, got %+v", spy.recs)
+	}
+	if spy.recs[0].TenantID != "tenant-fs" || spy.recs[0].LossReason != "governor_resource_saver_throttle" || spy.recs[0].LossKind != "COLLECTOR_THROTTLED" {
+		t.Fatalf("unexpected RESOURCE-SAVER drop record: %+v", spy.recs[0])
+	}
+	if spy.recs[1].TenantID != "tenant-fs" || spy.recs[1].LossReason != "governor_emergency_throttle" || spy.recs[1].LossKind != "COLLECTOR_THROTTLED" {
+		t.Fatalf("unexpected EMERGENCY drop record: %+v", spy.recs[1])
+	}
+
+	// Verify shutdown channel discard uses EXTERNAL_QUEUE_DROP (created event lost before queue handoff).
+	fullOut := make(chan *events.CanonicalEvent) // unbuffered, no receiver
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	col.SetResourceState("NORMAL")
+	col.handleEvent(cancelCtx, fsnotify.Event{Name: "c.log", Op: fsnotify.Create}, fullOut)
+	if len(spy.recs) != 3 || spy.recs[2].LossKind != "EXTERNAL_QUEUE_DROP" || spy.recs[2].LossReason != "collector_shutdown_channel_discard" || spy.recs[2].EventID == "" {
+		t.Fatalf("expected shutdown channel discard recorded as EXTERNAL_QUEUE_DROP with EventID, got %+v", spy.recs)
 	}
 }

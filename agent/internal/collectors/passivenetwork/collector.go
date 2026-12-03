@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"redcyberfox/agent/internal/config"
+	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
 )
 
@@ -47,6 +48,33 @@ type Collector struct {
 
 	dropCount    atomic.Uint64
 	processCount atomic.Uint64
+	lossSinkMu   sync.RWMutex
+	lossSink     interfaces.ExternalLossSink
+}
+
+// SetExternalLossSink attaches a lock-free external loss sink for constructed events discarded at shutdown.
+func (c *Collector) SetExternalLossSink(sink interfaces.ExternalLossSink) {
+	c.lossSinkMu.Lock()
+	c.lossSink = sink
+	c.lossSinkMu.Unlock()
+}
+
+func (c *Collector) reportShutdownDiscard(ev *events.CanonicalEvent) {
+	c.lossSinkMu.RLock()
+	sink := c.lossSink
+	c.lossSinkMu.RUnlock()
+	if sink == nil || ev == nil {
+		return
+	}
+	sink.ReportExternalDrop(interfaces.ExternalLossRecord{
+		TenantID:   ev.TenantID,
+		Source:     "passive_network",
+		Severity:   ev.Severity,
+		LossKind:   "EXTERNAL_QUEUE_DROP",
+		EventID:    ev.EventID,
+		LossReason: "collector_shutdown_channel_discard",
+		Count:      1,
+	})
 }
 
 // Option configures optional parameters for Collector.
@@ -228,6 +256,7 @@ func (c *Collector) processRaw(ctx context.Context, raw RawObservation, out chan
 	// Cancellation-aware bounded delivery to downstream
 	select {
 	case <-ctx.Done():
+		c.reportShutdownDiscard(ev)
 		return
 	case out <- ev:
 	}

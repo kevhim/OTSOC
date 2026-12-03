@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"redcyberfox/agent/internal/config"
+	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
 )
 
@@ -14,9 +15,10 @@ import (
 // OS-specific implementations (e.g. Linux /proc or Windows ETW) will be
 // attached to this struct in future phases.
 type ProcessCollector struct {
-	engine *LifecycleEngine
-	cfg    *config.Config
-	cancel context.CancelFunc
+	engine   *LifecycleEngine
+	cfg      *config.Config
+	cancel   context.CancelFunc
+	lossSink interfaces.ExternalLossSink
 
 	mu      sync.Mutex
 	wg      sync.WaitGroup
@@ -28,6 +30,18 @@ type ProcessCollector struct {
 func NewCollector(cfg *config.Config) *ProcessCollector {
 	return &ProcessCollector{
 		cfg: cfg,
+	}
+}
+
+// SetExternalLossSink attaches a lock-free external loss sink used if an already-constructed
+// CanonicalEvent is discarded at shutdown while waiting on a blocked output channel.
+func (c *ProcessCollector) SetExternalLossSink(sink interfaces.ExternalLossSink) {
+	c.mu.Lock()
+	c.lossSink = sink
+	eng := c.engine
+	c.mu.Unlock()
+	if eng != nil {
+		eng.SetExternalLossSink(sink)
 	}
 }
 
@@ -64,6 +78,12 @@ func (c *ProcessCollector) Start(ctx context.Context, out chan<- *events.Canonic
 	c.started = true
 
 	c.engine = NewLifecycleEngine(out)
+	if c.cfg != nil && c.cfg.TenantID != "" {
+		c.engine.SetTenantID(c.cfg.TenantID)
+	}
+	if c.lossSink != nil {
+		c.engine.SetExternalLossSink(c.lossSink)
+	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel

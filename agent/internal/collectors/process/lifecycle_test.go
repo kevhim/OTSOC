@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
 )
 
@@ -364,5 +365,37 @@ func TestLifecycleEngine_DeterministicOrdering(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+type procLossSpy struct {
+	mu   sync.Mutex
+	recs []interfaces.ExternalLossRecord
+}
+
+func (s *procLossSpy) ReportExternalDrop(rec interfaces.ExternalLossRecord) {
+	s.mu.Lock()
+	s.recs = append(s.recs, rec)
+	s.mu.Unlock()
+}
+
+func TestLifecycleEngine_ShutdownDiscardReportsExternalLoss(t *testing.T) {
+	out := make(chan *events.CanonicalEvent) // unbuffered, unread
+	engine := NewLifecycleEngine(out)
+	spy := &procLossSpy{}
+	engine.SetTenantID("tenant-proc")
+	engine.SetExternalLossSink(spy)
+	engine.Reconcile(context.Background(), &Snapshot{})
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	engine.HandleEvent(cancelCtx, &Instance{PID: 4321, StartTime: time.Now(), Name: strPtr("blocked.exe")}, true)
+
+	spy.mu.Lock()
+	got := append([]interfaces.ExternalLossRecord(nil), spy.recs...)
+	spy.mu.Unlock()
+	if len(got) != 1 || got[0].LossKind != "EXTERNAL_QUEUE_DROP" || got[0].LossReason != "collector_shutdown_channel_discard" ||
+		got[0].TenantID != "tenant-proc" || got[0].Source != "process_collector" || got[0].EventID == "" {
+		t.Fatalf("expected process shutdown discard reported as EXTERNAL_QUEUE_DROP, got %+v", got)
 	}
 }

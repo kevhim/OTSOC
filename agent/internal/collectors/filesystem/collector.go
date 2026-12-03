@@ -12,6 +12,7 @@ import (
 
 	"redcyberfox/agent/internal/config"
 	"redcyberfox/agent/internal/governor"
+	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
 
 	"github.com/fsnotify/fsnotify"
@@ -26,6 +27,41 @@ type Collector struct {
 	wg            sync.WaitGroup
 	resourceState atomic.Pointer[string]
 	droppedEvents atomic.Uint64
+	lossSinkMu    sync.RWMutex
+	lossSink      interfaces.ExternalLossSink
+}
+
+// SetExternalLossSink attaches a non-blocking external loss sink for resource-governor throttled drops.
+func (c *Collector) SetExternalLossSink(sink interfaces.ExternalLossSink) {
+	c.lossSinkMu.Lock()
+	c.lossSink = sink
+	c.lossSinkMu.Unlock()
+}
+
+func (c *Collector) reportDrop(reason string) {
+	c.reportExternalLoss("COLLECTOR_THROTTLED", reason, "")
+}
+
+func (c *Collector) reportExternalLoss(lossKind, reason, eventID string) {
+	c.lossSinkMu.RLock()
+	sink := c.lossSink
+	c.lossSinkMu.RUnlock()
+	if sink == nil {
+		return
+	}
+	tenant := ""
+	if c.cfg != nil {
+		tenant = c.cfg.TenantID
+	}
+	sink.ReportExternalDrop(interfaces.ExternalLossRecord{
+		TenantID:   tenant,
+		Source:     "filesystem_collector",
+		Severity:   "INFO",
+		LossKind:   lossKind,
+		EventID:    eventID,
+		LossReason: reason,
+		Count:      1,
+	})
 }
 
 // SetResourceState updates the operating resource state for this collector,
@@ -137,6 +173,7 @@ func (c *Collector) handleEvent(ctx context.Context, event fsnotify.Event, out c
 	if state == governor.StateEmergency {
 		// In EMERGENCY mode, suspend non-critical filesystem telemetry to protect host stability.
 		c.droppedEvents.Add(1)
+		c.reportDrop("governor_emergency_throttle")
 		return
 	}
 
@@ -147,6 +184,7 @@ func (c *Collector) handleEvent(ctx context.Context, event fsnotify.Event, out c
 		// In RESOURCE-SAVER mode, throttle high-frequency modification writes.
 		if state == governor.StateResourceSaver {
 			c.droppedEvents.Add(1)
+			c.reportDrop("governor_resource_saver_throttle")
 			return
 		}
 		action = "FILE_MODIFY"
@@ -208,6 +246,7 @@ func (c *Collector) handleEvent(ctx context.Context, event fsnotify.Event, out c
 	case out <- ev:
 		return
 	case <-ctx.Done():
+		c.reportExternalLoss("EXTERNAL_QUEUE_DROP", "collector_shutdown_channel_discard", ev.EventID)
 		log.Printf("[ERROR] Filesystem collector shutting down; discarding observed event: %s %s", ev.Action, ev.Metadata["file_path"])
 		return
 	case <-timer.C:
@@ -219,6 +258,7 @@ func (c *Collector) handleEvent(ctx context.Context, event fsnotify.Event, out c
 			log.Printf("[INFO] Filesystem collector downstream pipeline recovered.")
 			return
 		case <-ctx.Done():
+			c.reportExternalLoss("EXTERNAL_QUEUE_DROP", "collector_shutdown_channel_discard", ev.EventID)
 			log.Printf("[ERROR] Filesystem collector shutting down while blocked on stalled pipeline; discarding observed event: %s %s", ev.Action, ev.Metadata["file_path"])
 			return
 		}

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
 )
 
@@ -909,5 +910,76 @@ func TestEventQueue_ClosePreservesAdapterHeldEvent_DeterministicRegression(t *te
 		if drained[i] != exp {
 			t.Fatalf("position %d: expected %s, got %s (full order: %v)", i, exp, drained[i], drained)
 		}
+	}
+}
+
+type queueDropSpy struct {
+	q       *EventQueue
+	mu      sync.Mutex
+	records []interfaces.ExternalLossRecord
+}
+
+func (s *queueDropSpy) ReportExternalDrop(rec interfaces.ExternalLossRecord) {
+	// Acquiring s.q.Depth() re-enters q.mu; holding q.mu across ReportExternalDrop would deadlock immediately.
+	_ = s.q.Depth()
+	s.mu.Lock()
+	s.records = append(s.records, rec)
+	s.mu.Unlock()
+}
+
+func TestEventQueue_ExternalLossSinkNonBlockingAndUnlocked(t *testing.T) {
+	q := New(2, 1)
+	defer q.Close()
+
+	spy := &queueDropSpy{q: q}
+	q.SetExternalLossSink(spy)
+
+	ctx := context.Background()
+	for i := 1; i <= 2; i++ {
+		if err := q.Enqueue(ctx, &events.CanonicalEvent{EventID: fmt.Sprintf("ring-%d", i), TenantID: "tenant-q", Source: "fs", Severity: "INFO"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. TryEnqueue overflow reports drop strictly outside q.mu
+	ok, err := q.TryEnqueue(&events.CanonicalEvent{EventID: "try-drop-1", TenantID: "tenant-q", Source: "fs", Severity: "INFO"})
+	if ok || err != nil {
+		t.Fatalf("expected TryEnqueue full => (false, nil), got (%v, %v)", ok, err)
+	}
+
+	// 2. Fill 1 waiter slot then overflow Enqueue => ErrQueueAtCapacity invokes sink outside q.mu
+	waiterErr := make(chan error, 1)
+	go func() {
+		waiterErr <- q.Enqueue(ctx, &events.CanonicalEvent{EventID: "waiter-1", TenantID: "tenant-q", Source: "fs", Severity: "INFO"})
+	}()
+	for q.WaitersCount() < 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	errCap := q.Enqueue(ctx, &events.CanonicalEvent{EventID: "cap-drop-2", TenantID: "tenant-q", Source: "plc", Severity: "WARNING"})
+	if !errors.Is(errCap, ErrQueueAtCapacity) {
+		t.Fatalf("expected ErrQueueAtCapacity, got %v", errCap)
+	}
+
+	spy.mu.Lock()
+	got := append([]interfaces.ExternalLossRecord(nil), spy.records...)
+	spy.mu.Unlock()
+
+	if len(got) != 2 {
+		t.Fatalf("expected 2 external loss reports (TryEnqueue + ErrQueueAtCapacity), got %+v", got)
+	}
+	if got[0].EventID != "try-drop-1" || got[0].LossReason != "eventqueue_try_enqueue_full" || got[0].LossKind != "EXTERNAL_QUEUE_DROP" {
+		t.Fatalf("unexpected first drop record: %+v", got[0])
+	}
+	if got[1].EventID != "cap-drop-2" || got[1].LossReason != "eventqueue_at_capacity" || got[1].Severity != "WARNING" || got[1].LossKind != "EXTERNAL_QUEUE_DROP" {
+		t.Fatalf("unexpected second drop record: %+v", got[1])
+	}
+
+	// Drain so blocked waiter exits cleanly
+	for i := 0; i < 3; i++ {
+		<-q.Out()
+	}
+	if wErr := <-waiterErr; wErr != nil {
+		t.Fatalf("waiter failed: %v", wErr)
 	}
 }

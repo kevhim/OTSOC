@@ -673,3 +673,49 @@ func TestIngestion_EventAccountingReconciliation(t *testing.T) {
 		t.Fatalf("expected 2 dropped, got %d", acc.DroppedTotal)
 	}
 }
+
+func TestIngestion_EnrichUsesAuthoritativeDeviceID_NeverAssetID(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "ingest_devid.db")
+	db := storage.NewSQLiteStorage(dbPath, "", 10*1024*1024)
+	if err := db.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	authDev := db.GetDeviceID()
+	authGen := db.GetStreamGenerationID()
+	const customAssetID = "plc-controller-asset-99"
+
+	eng := NewEngine(db, Config{
+		TenantID: "tenant-1",
+		SiteID:   "site-1",
+		AssetID:  customAssetID, // Deliberately distinct from db.GetDeviceID()
+	})
+
+	ev := &events.CanonicalEvent{
+		EventID:       "77777777-7777-4777-8777-000000000001",
+		OccurredAt:    time.Now().UTC(),
+		Source:        "process",
+		Category:      "process/exec",
+		Severity:      "INFO",
+		SchemaVersion: events.CurrentSchemaVersion,
+	}
+
+	outcome := eng.ProcessEvent(ctx, ctx, ev)
+	if outcome != OutcomeCommitted {
+		t.Fatalf("expected OutcomeCommitted, got %s", outcome)
+	}
+	if ev.AssetID != customAssetID {
+		t.Fatalf("expected AssetID %q preserved, got %q", customAssetID, ev.AssetID)
+	}
+	if ev.DeviceID != authDev || ev.DeviceID == customAssetID {
+		t.Fatalf("expected authoritative DeviceID %q (never AssetID %q), got %q", authDev, customAssetID, ev.DeviceID)
+	}
+	if ev.StreamGenerationID != authGen {
+		t.Fatalf("expected StreamGenerationID %q, got %q", authGen, ev.StreamGenerationID)
+	}
+	if ev.SeqNo != 1 {
+		t.Fatalf("expected SeqNo 1, got %d", ev.SeqNo)
+	}
+}

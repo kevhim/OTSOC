@@ -23,6 +23,7 @@ type ShutdownParams struct {
 	IngestWait           *sync.WaitGroup
 	Forwarder            interfaces.Stopper
 	MeasureJoin          func() error
+	PreStorageCloseFlush func(context.Context) error
 	Storage              interfaces.Storage
 	RawDB                *sql.DB
 	InitialPendingEvents *uint64
@@ -83,6 +84,14 @@ func ExecuteShutdown(params ShutdownParams) error {
 		if err := params.MeasureJoin(); err != nil {
 			log.Printf("ERROR: [Shutdown] Measurement runner error: %v", err)
 			shutdownErrors = append(shutdownErrors, fmt.Errorf("measurement runner: %w", err))
+		}
+	}
+
+	// 5b. Flush bounded decoupled queue-overflow loss bridge before inspecting/closing storage.
+	if params.PreStorageCloseFlush != nil {
+		if err := params.PreStorageCloseFlush(context.Background()); err != nil {
+			log.Printf("ERROR: [Shutdown] Pre-storage external loss flush failed: %v", err)
+			shutdownErrors = append(shutdownErrors, fmt.Errorf("external loss flush: %w", err))
 		}
 	}
 
