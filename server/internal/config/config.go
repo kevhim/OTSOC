@@ -2,24 +2,34 @@ package config
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
 
 type Config struct {
-	APIAddr     string
-	ValkeyAddr  string
-	DatabaseURL string
+	APIAddr                  string
+	ValkeyAddr               string
+	DatabaseURL              string
+	QuarantineEncryptionKey  string
+	RequireQuarantineEncrypt bool
 }
 
 func LoadConfig() Config {
+	reqEnc := strings.EqualFold(strings.TrimSpace(os.Getenv("QUARANTINE_REQUIRE_ENCRYPTION")), "true") ||
+		strings.TrimSpace(os.Getenv("QUARANTINE_REQUIRE_ENCRYPTION")) == "1"
+
 	cfg := Config{
-		APIAddr:     os.Getenv("API_ADDR"),
-		ValkeyAddr:  os.Getenv("VALKEY_ADDR"),
-		DatabaseURL: os.Getenv("DATABASE_URL"),
+		APIAddr:                  os.Getenv("API_ADDR"),
+		ValkeyAddr:               os.Getenv("VALKEY_ADDR"),
+		DatabaseURL:              os.Getenv("DATABASE_URL"),
+		QuarantineEncryptionKey:  strings.TrimSpace(os.Getenv("QUARANTINE_ENCRYPTION_KEY")),
+		RequireQuarantineEncrypt: reqEnc,
 	}
 
 	if cfg.APIAddr == "" {
@@ -33,6 +43,26 @@ func LoadConfig() Config {
 	}
 
 	return cfg
+}
+
+// ParseQuarantineEncryptionKey decodes a 32-byte AES-256 key from 64-char hex or base64.
+func ParseQuarantineEncryptionKey(raw string) ([]byte, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if len(raw) == 64 {
+		b, err := hex.DecodeString(raw)
+		if err == nil && len(b) == 32 {
+			return b, nil
+		}
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(raw); err == nil && len(b) == 32 {
+			return b, nil
+		}
+	}
+	return nil, fmt.Errorf("QUARANTINE_ENCRYPTION_KEY must encode exactly 32 bytes (64 hex chars or base64)")
 }
 
 func InitValkey(ctx context.Context, addr string) (*redis.Client, error) {

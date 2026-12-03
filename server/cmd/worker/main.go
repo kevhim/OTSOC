@@ -35,7 +35,14 @@ func main() {
 	}
 	defer dbpool.Close()
 
-	repo := db.NewRepository(dbpool)
+	qKey, err := config.ParseQuarantineEncryptionKey(cfg.QuarantineEncryptionKey)
+	if err != nil {
+		log.Fatalf("Invalid Quarantine Encryption Configuration: %v", err)
+	}
+	repo, err := db.NewRepositoryWithQuarantineConfig(dbpool, qKey, cfg.RequireQuarantineEncrypt)
+	if err != nil {
+		log.Fatalf("Repository Init Error: %v", err)
+	}
 
 	// 3. Initialize Consumer
 	hostname, _ := os.Hostname()

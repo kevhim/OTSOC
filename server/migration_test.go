@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -148,5 +150,160 @@ func TestMigrations(t *testing.T) {
 	`, schema).Scan(&alertIndexExists)
 	if err != nil || !alertIndexExists {
 		t.Fatalf("Index idx_alerts_tenant_created not found after migrations: %v", err)
+	}
+
+	// Verify Phase 4 Slice 1 columns, constraints, partial unique index, and quarantine table (003_stream_generation_identity.sql)
+	for _, col := range []string{"device_id", "stream_generation_id", "identity_status"} {
+		var colExists bool
+		if err := conn.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT FROM information_schema.columns
+				WHERE table_schema = $1 AND table_name = 'events' AND column_name = $2
+			)
+		`, schema, col).Scan(&colExists); err != nil || !colExists {
+			t.Fatalf("Expected events.%s column after migration 003: %v", col, err)
+		}
+	}
+
+	if err := conn.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT FROM information_schema.table_constraints
+			WHERE table_schema = $1 AND table_name = 'events' AND constraint_name = 'chk_events_stream_identity'
+		)
+	`, schema).Scan(&constraintExists); err != nil || !constraintExists {
+		t.Fatalf("Constraint chk_events_stream_identity not found after migrations: %v", err)
+	}
+
+	if err := conn.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT FROM pg_indexes
+			WHERE schemaname = $1 AND tablename = 'events' AND indexname = 'uq_events_device_generation_seq'
+		)
+	`, schema).Scan(&indexExists); err != nil || !indexExists {
+		t.Fatalf("Partial unique index uq_events_device_generation_seq not found after migrations: %v", err)
+	}
+
+	if err := conn.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT FROM information_schema.tables
+			WHERE table_schema = $1 AND table_name = 'stream_generation_conflicts'
+		)
+	`, schema).Scan(&exists); err != nil || !exists {
+		t.Fatalf("Table stream_generation_conflicts not found after migrations: %v", err)
+	}
+
+	if err := conn.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT FROM information_schema.table_constraints
+			WHERE table_schema = $1 AND table_name = 'stream_generation_conflicts' AND constraint_name = 'uq_stream_gen_conflicts_tuple'
+		)
+	`, schema).Scan(&constraintExists); err != nil || !constraintExists {
+		t.Fatalf("Constraint uq_stream_gen_conflicts_tuple not found after migrations: %v", err)
+	}
+
+	if err := conn.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT FROM information_schema.tables
+			WHERE table_schema = $1 AND table_name = 'quarantined_conflict_events'
+		)
+	`, schema).Scan(&exists); err != nil || !exists {
+		t.Fatalf("Table quarantined_conflict_events not found after migrations: %v", err)
+	}
+
+	for _, cName := range []string{"uq_quarantined_conflict_tuple", "chk_quarantined_payload_protection"} {
+		if err := conn.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT FROM information_schema.table_constraints
+				WHERE table_schema = $1 AND table_name = 'quarantined_conflict_events' AND constraint_name = $2
+			)
+		`, schema, cName).Scan(&constraintExists); err != nil || !constraintExists {
+			t.Fatalf("Constraint %s on quarantined_conflict_events not found after migrations: %v", cName, err)
+		}
+	}
+
+	// Verify unique-index enforcement (uq_events_device_generation_seq) and check constraint on fresh schema.
+	const testGen = "11111111-1111-4111-8111-111111111111"
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO events (event_id, tenant_id, site_id, device_id, stream_generation_id, identity_status, occurred_at, seq_no, source, category, severity, schema_version)
+		VALUES ('22222222-2222-4222-8222-000000000001', 't-fresh', 's1', 'dev-fresh', $1::uuid, 'ATTESTED_STREAM', NOW(), 1, 'sensor', 'proc', 'INFO', '1.0.0')
+	`, testGen); err != nil {
+		t.Fatalf("Failed inserting initial attested event on fresh schema: %v", err)
+	}
+	_, dupErr := conn.Exec(ctx, `
+		INSERT INTO events (event_id, tenant_id, site_id, device_id, stream_generation_id, identity_status, occurred_at, seq_no, source, category, severity, schema_version)
+		VALUES ('22222222-2222-4222-8222-000000000002', 't-fresh', 's1', 'dev-fresh', $1::uuid, 'ATTESTED_STREAM', NOW(), 1, 'sensor', 'proc', 'INFO', '1.0.0')
+	`, testGen)
+	var pgErr *pgconn.PgError
+	if !errors.As(dupErr, &pgErr) || pgErr.Code != "23505" || pgErr.ConstraintName != "uq_events_device_generation_seq" {
+		t.Fatalf("Expected unique violation on uq_events_device_generation_seq, got %v", dupErr)
+	}
+
+	// Verify legacy rows upgrade cleanly without fabricating generations and 003 re-execution is idempotent.
+	legacySchema := fmt.Sprintf("test_mig_legacy_%d", time.Now().UnixNano())
+	if _, err := conn.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %q", legacySchema)); err != nil {
+		t.Fatalf("Failed to create legacy verification schema: %v", err)
+	}
+	defer func() {
+		conn.Exec(context.Background(), fmt.Sprintf("DROP SCHEMA IF EXISTS %q CASCADE", legacySchema))
+	}()
+	if _, err := conn.Exec(ctx, fmt.Sprintf("SET search_path TO %q", legacySchema)); err != nil {
+		t.Fatalf("Failed to set search_path on legacy schema: %v", err)
+	}
+	readMig := func(name string) string {
+		p := filepath.Join("migrations", name)
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			p = filepath.Join("server/migrations", name)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("Failed reading migration %s: %v", name, err)
+		}
+		return string(b)
+	}
+	for _, m := range []string{"001_initial_events.sql", "002_phase_1_1_hardening.sql"} {
+		if _, err := conn.Exec(ctx, readMig(m)); err != nil {
+			t.Fatalf("Failed pre-003 setup %s: %v", m, err)
+		}
+	}
+	const legacyEventID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO events (event_id, tenant_id, site_id, occurred_at, seq_no, source, category, severity, schema_version)
+		VALUES ($1, 'legacy-tenant', 'legacy-site', NOW(), 77, 'legacy-sensor', 'telemetry', 'INFO', '1.0.0')
+	`, legacyEventID); err != nil {
+		t.Fatalf("Failed inserting legacy pre-003 event: %v", err)
+	}
+	mig003 := readMig("003_stream_generation_identity.sql")
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, err := conn.Exec(ctx, mig003); err != nil {
+			t.Fatalf("Migration 003 execution #%d failed: %v", attempt, err)
+		}
+	}
+	var gotDev, gotGen *string
+	var gotStatus string
+	var gotSeq int64
+	if err := conn.QueryRow(ctx, `
+		SELECT device_id, stream_generation_id::text, identity_status, seq_no
+		FROM events WHERE tenant_id = 'legacy-tenant' AND event_id = $1::uuid
+	`, legacyEventID).Scan(&gotDev, &gotGen, &gotStatus, &gotSeq); err != nil {
+		t.Fatalf("Failed querying upgraded legacy event: %v", err)
+	}
+	if gotDev != nil || gotGen != nil || gotStatus != "LEGACY_UNATTRIBUTED" || gotSeq != 77 {
+		t.Fatalf("Legacy row corrupted or fabricated generation: dev=%v gen=%v status=%q seq=%d", gotDev, gotGen, gotStatus, gotSeq)
+	}
+
+	// Second legacy event with same seq_no=77 and NULL device/generation coexists cleanly without shared generation collisions.
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO events (event_id, tenant_id, site_id, occurred_at, seq_no, source, category, severity, schema_version)
+		VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab', 'legacy-tenant', 'legacy-site', NOW(), 77, 'legacy-sensor-2', 'telemetry', 'INFO', '1.0.0')
+	`); err != nil {
+		t.Fatalf("Expected legacy events with NULL stream identity and matching seq_no=77 to remain compatible: %v", err)
+	}
+
+	// chk_events_stream_identity must reject half-attributed or nil-UUID rows.
+	if _, badErr := conn.Exec(ctx, `
+		INSERT INTO events (event_id, tenant_id, site_id, device_id, stream_generation_id, identity_status, occurred_at, seq_no, source, category, severity, schema_version)
+		VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac', 'legacy-tenant', 'legacy-site', 'dev-bad', '00000000-0000-0000-0000-000000000000'::uuid, 'ATTESTED_STREAM', NOW(), 1, 's', 'c', 'INFO', '1.0.0')
+	`); badErr == nil {
+		t.Fatalf("Expected chk_events_stream_identity to reject nil stream_generation_id")
 	}
 }

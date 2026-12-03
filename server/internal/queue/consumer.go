@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -15,26 +16,32 @@ import (
 )
 
 const (
-	RecoveryInterval  = 1 * time.Minute
-	MinIdleTime       = 1 * time.Minute
-	RecoveryBatchSize = 100
+	RecoveryInterval       = 1 * time.Minute
+	MinIdleTime            = 1 * time.Minute
+	RecoveryBatchSize      = 100
+	maxRecoveryBatchesPass = 100
 )
 
 type Consumer struct {
-	client   *redis.Client
-	repo     *db.Repository
-	stream   string
-	group    string
-	consumer string
+	client           *redis.Client
+	repo             *db.Repository
+	stream           string
+	group            string
+	consumer         string
+	recoveryInterval time.Duration
+	minIdleTime      time.Duration
+	testBeforeXAck   func(msgID string, ev *events.CanonicalEvent, conflictErr error)
 }
 
 func NewConsumer(client *redis.Client, repo *db.Repository, stream, group, consumer string) *Consumer {
 	return &Consumer{
-		client:   client,
-		repo:     repo,
-		stream:   stream,
-		group:    group,
-		consumer: consumer,
+		client:           client,
+		repo:             repo,
+		stream:           stream,
+		group:            group,
+		consumer:         consumer,
+		recoveryInterval: RecoveryInterval,
+		minIdleTime:      MinIdleTime,
 	}
 }
 
@@ -56,16 +63,21 @@ func (c *Consumer) Start(ctx context.Context) error {
 		return nil
 	}
 
+	recInterval := c.recoveryInterval
+	if recInterval <= 0 {
+		recInterval = RecoveryInterval
+	}
+
 	// 1. Recover pending messages continuously in background
 	go func() {
-		ticker := time.NewTicker(RecoveryInterval)
+		ticker := time.NewTicker(recInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := c.recoverPending(ctx); err != nil {
+				if err := c.recoverPending(ctx); err != nil && ctx.Err() == nil {
 					log.Printf("Error recovering pending messages: %v", err)
 				}
 			}
@@ -116,46 +128,51 @@ func (c *Consumer) Start(ctx context.Context) error {
 	}
 }
 
-// recoverPending claims and processes unACKed messages from crashed workers
+// recoverPending reclaims and reprocesses unACKed PEL entries whose idle time >= minIdle
+// across both the active consumer (transient DB/quarantine failure recovery) and crashed
+// peer consumers via Valkey XAUTOCLAIM.
 func (c *Consumer) recoverPending(ctx context.Context) error {
 	log.Println("Checking for pending (unACKed) messages...")
 
-	pending, err := c.client.XPendingExt(ctx, &redis.XPendingExtArgs{
-		Stream: c.stream,
-		Group:  c.group,
-		Start:  "-",
-		End:    "+",
-		Count:  RecoveryBatchSize, // Bounded batch to prevent blocking forever if backlog is huge
-	}).Result()
-
-	if err != nil {
-		return err
+	minIdle := c.minIdleTime
+	if minIdle <= 0 {
+		minIdle = MinIdleTime
 	}
 
-	for _, p := range pending {
-		// Reclaim if idle for more than configured MinIdleTime
-		if p.Idle > MinIdleTime {
-			log.Printf("Reclaiming idle message %s", p.ID)
-			errClaim := c.client.XClaim(ctx, &redis.XClaimArgs{
-				Stream:   c.stream,
-				Group:    c.group,
-				Consumer: c.consumer,
-				MinIdle:  MinIdleTime,
-				Messages: []string{p.ID},
-			}).Err()
+	start := "0-0"
+	for pass := 0; pass < maxRecoveryBatchesPass; pass++ {
+		if ctx.Err() != nil {
+			return nil
+		}
+		claimed, nextStart, err := c.client.XAutoClaim(ctx, &redis.XAutoClaimArgs{
+			Stream:   c.stream,
+			Group:    c.group,
+			Consumer: c.consumer,
+			MinIdle:  minIdle,
+			Start:    start,
+			Count:    RecoveryBatchSize,
+		}).Result()
+		if err != nil {
+			return err
+		}
 
-			if errClaim != nil {
-				log.Printf("Failed to XClaim message %s: %v", p.ID, errClaim)
+		for _, msg := range claimed {
+			if ctx.Err() != nil {
+				return nil
+			}
+			// Reclaimed tombstone entries (already XDEL'd from stream) hold empty Values; ACK cleanly.
+			if len(msg.Values) == 0 {
+				_ = c.client.XAck(ctx, c.stream, c.group, msg.ID).Err()
 				continue
 			}
-
-			// We fetch the message explicitly to process it
-			msgs, err := c.client.XRange(ctx, c.stream, p.ID, p.ID).Result()
-			if err == nil && len(msgs) > 0 {
-				msg := msgs[0]
-				c.processMessage(ctx, msg, p.RetryCount, p.Idle)
-			}
+			log.Printf("Reclaimed pending message %s via XAUTOCLAIM (consumer=%s)", msg.ID, c.consumer)
+			c.processMessage(ctx, msg, 1, minIdle)
 		}
+
+		if nextStart == "" || nextStart == "0-0" || (nextStart == start && len(claimed) == 0) {
+			break
+		}
+		start = nextStart
 	}
 	return nil
 }
@@ -178,6 +195,33 @@ func (c *Consumer) sendToDLQ(ctx context.Context, msgID string, payload string, 
 		},
 	}).Err()
 	return err
+}
+
+func conflictDLQPayload(ev *events.CanonicalEvent, conflictID, conflictReason string) string {
+	if ev == nil {
+		return "{}"
+	}
+	m := map[string]interface{}{
+		"event_id":             ev.EventID,
+		"tenant_id":            ev.TenantID,
+		"device_id":            ev.DeviceID,
+		"stream_generation_id": ev.StreamGenerationID,
+		"seq_no":               ev.SeqNo,
+		"source":               ev.Source,
+		"category":             ev.Category,
+		"severity":             ev.Severity,
+	}
+	if conflictID != "" {
+		m["conflict_id"] = conflictID
+	}
+	if conflictReason != "" {
+		m["conflict_reason"] = conflictReason
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
 }
 
 func (c *Consumer) processMessage(ctx context.Context, msg redis.XMessage, retryCount int64, idle time.Duration) {
@@ -210,9 +254,34 @@ func (c *Consumer) processMessage(ctx context.Context, msg redis.XMessage, retry
 	// At-least-once delivery + Idempotent Persistence
 	_, err = c.repo.PersistEvent(ctx, ev)
 	if err != nil {
-		// Postgres persistence failed! We do NOT ACK.
-		// It will remain pending and be picked up on retry.
-		log.Printf("Persistence failed for %s (msg: %s): %v. Will not ACK.", ev.EventID, msg.ID, err)
+		if errors.Is(err, db.ErrStreamGenerationConflict) || errors.Is(err, db.ErrInvalidStreamIdentity) {
+			var conflictErr *db.StreamGenerationConflictError
+			var conflictID, reason string
+			if errors.As(err, &conflictErr) {
+				conflictID = conflictErr.ConflictID
+				reason = conflictErr.Reason
+			}
+			log.Printf("Quarantining stream identity conflict for event %s (msg: %s, conflict_id=%s device=%s gen=%s seq=%d): %v",
+				ev.EventID, msg.ID, conflictID, ev.DeviceID, ev.StreamGenerationID, ev.SeqNo, err)
+			summary := conflictDLQPayload(ev, conflictID, reason)
+			failureType := "stream_generation_conflict"
+			if errors.Is(err, db.ErrInvalidStreamIdentity) {
+				failureType = "invalid_stream_identity"
+			}
+			if dlqErr := c.sendToDLQ(ctx, msg.ID, summary, err.Error(), failureType, retryCount, idle); dlqErr == nil {
+				if c.testBeforeXAck != nil {
+					c.testBeforeXAck(msg.ID, ev, err)
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				c.client.XAck(ctx, c.stream, c.group, msg.ID)
+			}
+			return
+		}
+		// Postgres persistence or conflict-quarantine failed! We MUST NOT DLQ and MUST NOT ACK.
+		// Message remains un-ACKed in Valkey PEL for automatic redelivery.
+		log.Printf("Persistence/quarantine failed for %s (msg: %s): %v. Will not ACK.", ev.EventID, msg.ID, err)
 		return
 	}
 

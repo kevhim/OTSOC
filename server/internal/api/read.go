@@ -39,7 +39,8 @@ func (h *ReadHandler) ServeEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rows, err := h.db.Query(r.Context(), `
-		SELECT event_id, tenant_id, site_id, occurred_at, severity, source, category, seq_no
+		SELECT event_id, tenant_id, site_id, occurred_at, severity, source, category, seq_no,
+		       COALESCE(device_id, ''), COALESCE(stream_generation_id::text, '')
 		FROM events
 		WHERE tenant_id = $1
 		ORDER BY occurred_at DESC
@@ -55,13 +56,13 @@ func (h *ReadHandler) ServeEvents(w http.ResponseWriter, r *http.Request) {
 	var result []map[string]interface{}
 	for rows.Next() {
 		var ev events.CanonicalEvent
-		err := rows.Scan(&ev.EventID, &ev.TenantID, &ev.SiteID, &ev.OccurredAt, &ev.Severity, &ev.Source, &ev.Category, &ev.SeqNo)
+		err := rows.Scan(&ev.EventID, &ev.TenantID, &ev.SiteID, &ev.OccurredAt, &ev.Severity, &ev.Source, &ev.Category, &ev.SeqNo, &ev.DeviceID, &ev.StreamGenerationID)
 		if err != nil {
 			log.Printf("Failed to scan event row: %v", err)
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
-		result = append(result, map[string]interface{}{
+		item := map[string]interface{}{
 			"event_id":    ev.EventID,
 			"tenant_id":   ev.TenantID,
 			"site_id":     ev.SiteID,
@@ -70,7 +71,14 @@ func (h *ReadHandler) ServeEvents(w http.ResponseWriter, r *http.Request) {
 			"source":      ev.Source,
 			"category":    ev.Category,
 			"seq_no":      ev.SeqNo,
-		})
+		}
+		if ev.DeviceID != "" {
+			item["device_id"] = ev.DeviceID
+		}
+		if ev.StreamGenerationID != "" {
+			item["stream_generation_id"] = ev.StreamGenerationID
+		}
+		result = append(result, item)
 	}
 
 	if err := rows.Err(); err != nil {
