@@ -8,6 +8,8 @@
     "site_id": { "type": "string" },
     "asset_id": { "type": "string" },
     "sensor_id": { "type": "string" },
+    "device_id": { "type": "string", "maxLength": 128 },
+    "stream_generation_id": { "type": "string", "format": "uuid" },
     "occurred_at": { "type": "string", "format": "date-time" },
     "received_at": { "type": "string", "format": "date-time" },
     "seq_no": { "type": "integer" },

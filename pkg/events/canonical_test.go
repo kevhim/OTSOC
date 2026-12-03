@@ -194,6 +194,70 @@ func TestCanonicalEventValidation(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "valid stream identity pair",
+			mutate: func(e *CanonicalEvent) {
+				e.DeviceID = "device-edge-01"
+				e.StreamGenerationID = "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+				e.SeqNo = 1
+			},
+			wantErr: false,
+		},
+		{
+			name: "device_id without stream_generation_id",
+			mutate: func(e *CanonicalEvent) {
+				e.DeviceID = "device-edge-01"
+			},
+			wantErr: true,
+		},
+		{
+			name: "stream_generation_id without device_id",
+			mutate: func(e *CanonicalEvent) {
+				e.StreamGenerationID = "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid stream_generation_id format",
+			mutate: func(e *CanonicalEvent) {
+				e.DeviceID = "device-edge-01"
+				e.StreamGenerationID = "not-a-uuid"
+			},
+			wantErr: true,
+		},
+		{
+			name: "nil stream_generation_id rejected",
+			mutate: func(e *CanonicalEvent) {
+				e.DeviceID = "device-edge-01"
+				e.StreamGenerationID = "00000000-0000-0000-0000-000000000000"
+			},
+			wantErr: true,
+		},
+		{
+			name: "stream_generation_id requires seq_no >= 1",
+			mutate: func(e *CanonicalEvent) {
+				e.DeviceID = "device-edge-01"
+				e.StreamGenerationID = "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+				e.SeqNo = 0
+			},
+			wantErr: true,
+		},
+		{
+			name: "device_id exceeds PostgreSQL limit",
+			mutate: func(e *CanonicalEvent) {
+				e.DeviceID = strings.Repeat("d", 129)
+				e.StreamGenerationID = "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+			},
+			wantErr: true,
+		},
+		{
+			name: "blank device_id rejected",
+			mutate: func(e *CanonicalEvent) {
+				e.DeviceID = "   "
+				e.StreamGenerationID = "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -210,6 +274,8 @@ func TestCanonicalEventValidation(t *testing.T) {
 
 func TestSerializeDeserialize(t *testing.T) {
 	original := validEvent()
+	original.DeviceID = "device-edge-01"
+	original.StreamGenerationID = "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
 	original.Metadata = map[string]interface{}{
 		"foo": "bar",
 		"baz": 123.0,
@@ -227,6 +293,12 @@ func TestSerializeDeserialize(t *testing.T) {
 
 	if deserialized.EventID != original.EventID {
 		t.Errorf("Expected EventID %s, got %s", original.EventID, deserialized.EventID)
+	}
+	if deserialized.DeviceID != original.DeviceID {
+		t.Errorf("Expected DeviceID %s, got %s", original.DeviceID, deserialized.DeviceID)
+	}
+	if deserialized.StreamGenerationID != original.StreamGenerationID {
+		t.Errorf("Expected StreamGenerationID %s, got %s", original.StreamGenerationID, deserialized.StreamGenerationID)
 	}
 
 	if deserialized.Severity != original.Severity {

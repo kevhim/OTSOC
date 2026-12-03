@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -15,29 +16,31 @@ import (
 // defined in ADR 0006. It acts as the system-wide contract for all
 // data passing through the RedCyberFox pipeline.
 type CanonicalEvent struct {
-	EventID         string                 `json:"event_id"`
-	TenantID        string                 `json:"tenant_id"`
-	SiteID          string                 `json:"site_id"`
-	AssetID         string                 `json:"asset_id,omitempty"`
-	SensorID        string                 `json:"sensor_id,omitempty"`
-	OccurredAt      time.Time              `json:"occurred_at"`
-	ReceivedAt      time.Time              `json:"received_at,omitempty"`
-	SeqNo           int64                  `json:"seq_no"`
-	Source          string                 `json:"source"`
-	Category        string                 `json:"category"`
-	Severity        string                 `json:"severity"`
-	Confidence      *float64               `json:"confidence,omitempty"`
-	Protocol        string                 `json:"protocol,omitempty"`
-	Src             string                 `json:"src,omitempty"`
-	Dst             string                 `json:"dst,omitempty"`
-	Action          string                 `json:"action,omitempty"`
-	Metadata        map[string]interface{} `json:"metadata,omitempty"`
-	RuleID          string                 `json:"rule_id,omitempty"`
-	RuleVersion     string                 `json:"rule_version,omitempty"`
-	AttckEnterprise []string               `json:"attck_enterprise,omitempty"`
-	AttckICS        []string               `json:"attck_ics,omitempty"`
-	QualityFlags    []string               `json:"quality_flags,omitempty"`
-	SchemaVersion   string                 `json:"schema_version"`
+	EventID            string                 `json:"event_id"`
+	TenantID           string                 `json:"tenant_id"`
+	SiteID             string                 `json:"site_id"`
+	AssetID            string                 `json:"asset_id,omitempty"`
+	SensorID           string                 `json:"sensor_id,omitempty"`
+	DeviceID           string                 `json:"device_id,omitempty"`
+	StreamGenerationID string                 `json:"stream_generation_id,omitempty"`
+	OccurredAt         time.Time              `json:"occurred_at"`
+	ReceivedAt         time.Time              `json:"received_at,omitempty"`
+	SeqNo              int64                  `json:"seq_no"`
+	Source             string                 `json:"source"`
+	Category           string                 `json:"category"`
+	Severity           string                 `json:"severity"`
+	Confidence         *float64               `json:"confidence,omitempty"`
+	Protocol           string                 `json:"protocol,omitempty"`
+	Src                string                 `json:"src,omitempty"`
+	Dst                string                 `json:"dst,omitempty"`
+	Action             string                 `json:"action,omitempty"`
+	Metadata           map[string]interface{} `json:"metadata,omitempty"`
+	RuleID             string                 `json:"rule_id,omitempty"`
+	RuleVersion        string                 `json:"rule_version,omitempty"`
+	AttckEnterprise    []string               `json:"attck_enterprise,omitempty"`
+	AttckICS           []string               `json:"attck_ics,omitempty"`
+	QualityFlags       []string               `json:"quality_flags,omitempty"`
+	SchemaVersion      string                 `json:"schema_version"`
 }
 
 // Alert represents a Phase-1 Alert derived from events
@@ -64,6 +67,19 @@ func Deserialize(data []byte) (*CanonicalEvent, error) {
 
 // CurrentSchemaVersion defines the canonical version expected by this implementation
 const CurrentSchemaVersion = "1.0.0"
+
+const (
+	// CategoryDetectionFinding marks derived detection finding events (excluded from local re-scanning).
+	CategoryDetectionFinding = "detection/finding"
+	// CategoryDetectionScanStatus marks local scan-status events (excluded from local re-scanning).
+	CategoryDetectionScanStatus = "detection/scan_status"
+)
+
+// IsLocallyScannableCategory reports whether an event category is eligible for
+// evaluation by the local endpoint detection engine rather than bypassed to prevent loops.
+func IsLocallyScannableCategory(category string) bool {
+	return category != CategoryDetectionFinding && category != CategoryDetectionScanStatus
+}
 
 var tenantSiteRegex = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
 
@@ -94,6 +110,25 @@ func (e *CanonicalEvent) Validate() error {
 		return fmt.Errorf("seq_no cannot be negative")
 	}
 
+	if (e.DeviceID == "") != (e.StreamGenerationID == "") {
+		return fmt.Errorf("device_id and stream_generation_id must both be provided or both omitted")
+	}
+	if e.DeviceID != "" && strings.TrimSpace(e.DeviceID) == "" {
+		return fmt.Errorf("device_id must not be blank")
+	}
+	if e.StreamGenerationID != "" {
+		parsedGen, err := uuid.Parse(e.StreamGenerationID)
+		if err != nil {
+			return fmt.Errorf("invalid stream_generation_id: %w", err)
+		}
+		if parsedGen == uuid.Nil {
+			return fmt.Errorf("invalid stream_generation_id: nil UUID is not permitted")
+		}
+		if e.SeqNo < 1 {
+			return fmt.Errorf("seq_no must be >= 1 when stream_generation_id is set")
+		}
+	}
+
 	switch e.Severity {
 	case "DEBUG", "INFO", "WARNING", "CRITICAL", "FATAL":
 		// valid
@@ -108,6 +143,7 @@ func (e *CanonicalEvent) Validate() error {
 		value string
 		limit int
 	}{
+		{"device_id", e.DeviceID, 128},
 		{"asset_id", e.AssetID, 128}, {"sensor_id", e.SensorID, 128},
 		{"source", e.Source, 255}, {"category", e.Category, 255},
 		{"protocol", e.Protocol, 128}, {"src", e.Src, 255},
