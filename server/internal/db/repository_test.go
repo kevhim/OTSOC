@@ -354,14 +354,24 @@ func TestRepository_StreamGeneration_IdempotencyConflictConcurrencyAndTenantIsol
 		t.Fatal(err)
 	}
 	if err := pool.QueryRow(ctx, `
-		SELECT COUNT(*), MIN(protection_mode), MAX(protected_payload)
+		SELECT COUNT(*), COALESCE(MIN(protection_mode), '')
 		FROM quarantined_conflict_events
 		WHERE conflict_id = $1::uuid
-	`, conflictErr.ConflictID).Scan(&quarantinePayloadCount, &protMode, &rawCiphertext); err != nil {
+	`, conflictErr.ConflictID).Scan(&quarantinePayloadCount, &protMode); err != nil {
 		t.Fatal(err)
 	}
 	if quarantineMetaCount != 1 || quarantinePayloadCount != 1 || protMode != QuarantineProtectionAES256GCM {
 		t.Fatalf("unexpected quarantine counts/mode: meta=%d payload=%d mode=%q", quarantineMetaCount, quarantinePayloadCount, protMode)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT protected_payload
+		FROM quarantined_conflict_events
+		WHERE conflict_id = $1::uuid
+	`, conflictErr.ConflictID).Scan(&rawCiphertext); err != nil {
+		t.Fatal(err)
+	}
+	if len(rawCiphertext) == 0 {
+		t.Fatalf("expected non-empty quarantined_conflict_events ciphertext")
 	}
 	if bytes.Contains(rawCiphertext, []byte("SECRET_TOKEN_XYZ_DO_NOT_LEAK")) ||
 		bytes.Contains(rawCiphertext, []byte("192.168.99.11")) ||

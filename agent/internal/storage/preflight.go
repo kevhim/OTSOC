@@ -50,14 +50,141 @@ func resolveVacuumTempDir(fallbackDir string) string {
 
 func resolveWindowsTempDirWith(pragmaTempDir string, getTempPathFn func() (string, error), fallbackDir string) string {
 	if clean := strings.TrimSpace(pragmaTempDir); clean != "" {
-		return filepath.Clean(clean)
+		return cleanWindowsPath(clean)
 	}
 	if getTempPathFn != nil {
-		if p, err := getTempPathFn(); err == nil && strings.TrimSpace(p) != "" {
-			return filepath.Clean(p)
+		if p, err := getTempPathFn(); err == nil {
+			if clean := strings.TrimSpace(p); clean != "" {
+				return cleanWindowsPath(clean)
+			}
 		}
 	}
 	return fallbackDir
+}
+
+// cleanWindowsPath lexically normalizes a Windows file path using Win32 path
+// grammar regardless of the host OS runtime (e.g. Linux vs Windows).
+func cleanWindowsPath(raw string) string {
+	s := strings.ReplaceAll(raw, "/", `\`)
+	if s == "" {
+		return "."
+	}
+
+	volLen := windowsVolumeNameLen(s)
+	vol := s[:volLen]
+	rest := s[volLen:]
+
+	if rest == "" {
+		if volLen > 1 && vol[0] == '\\' && vol[1] == '\\' {
+			return vol
+		}
+		return vol + "."
+	}
+
+	rooted := rest[0] == '\\'
+	parts := strings.Split(rest, `\`)
+	stack := make([]string, 0, len(parts))
+	for _, part := range parts {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			if len(stack) > 0 && stack[len(stack)-1] != ".." {
+				stack = stack[:len(stack)-1]
+			} else if !rooted {
+				stack = append(stack, "..")
+			}
+		default:
+			stack = append(stack, part)
+		}
+	}
+
+	var cleanRest string
+	if rooted {
+		if len(stack) == 0 {
+			cleanRest = `\`
+		} else {
+			cleanRest = `\` + strings.Join(stack, `\`)
+		}
+	} else if len(stack) == 0 {
+		cleanRest = "."
+	} else {
+		cleanRest = strings.Join(stack, `\`)
+	}
+
+	// Guard against turning relative/rooted non-device paths into drive or NT device paths.
+	if volLen == 0 {
+		if !rooted {
+			firstSeg := cleanRest
+			if idx := strings.IndexByte(firstSeg, '\\'); idx >= 0 {
+				firstSeg = firstSeg[:idx]
+			}
+			if strings.ContainsRune(firstSeg, ':') {
+				cleanRest = `.\` + cleanRest
+			}
+		} else if strings.HasPrefix(cleanRest, `\??`) && (len(cleanRest) == 3 || cleanRest[3] == '\\') {
+			cleanRest = `\.` + cleanRest
+		}
+	}
+
+	return vol + cleanRest
+}
+
+func windowsVolumeNameLen(s string) int {
+	switch {
+	case len(s) >= 2 && s[1] == ':':
+		return 2
+	case len(s) == 0 || s[0] != '\\':
+		return 0
+	case windowsHasPrefixFold(s, `\\.`) || windowsHasPrefixFold(s, `\\?`) || windowsHasPrefixFold(s, `\??`):
+		if len(s) == 3 {
+			return 3
+		}
+		if len(s) > 4 && windowsHasPrefixFold(s[4:], "UNC") {
+			return validWindowsVolumeLen(s, uncVolumeLen(s, len(`\\.\UNC\`)))
+		}
+		tail := s[4:]
+		if idx := strings.IndexByte(tail, '\\'); idx >= 0 {
+			return validWindowsVolumeLen(s, 4+idx)
+		}
+		return validWindowsVolumeLen(s, len(s))
+	case len(s) >= 2 && s[1] == '\\':
+		return validWindowsVolumeLen(s, uncVolumeLen(s, 2))
+	default:
+		return 0
+	}
+}
+
+func windowsHasPrefixFold(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	if !strings.EqualFold(s[:len(prefix)], prefix) {
+		return false
+	}
+	return len(s) == len(prefix) || s[len(prefix)] == '\\'
+}
+
+func uncVolumeLen(s string, prefixLen int) int {
+	seps := 0
+	for i := prefixLen; i < len(s); i++ {
+		if s[i] == '\\' {
+			seps++
+			if seps == 2 {
+				return i
+			}
+		}
+	}
+	return len(s)
+}
+
+func validWindowsVolumeLen(s string, n int) int {
+	for _, part := range strings.Split(s[:n], `\`) {
+		if part == ".." {
+			return 0
+		}
+	}
+	return n
 }
 
 func resolveUnixTempDirWith(pragmaTempDir, sqliteTmpdir, tmpdir, wd string, isWritableDir func(string) bool, fallbackDir string) string {

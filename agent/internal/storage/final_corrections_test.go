@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -992,7 +993,8 @@ func TestStorage_HealthSignals_IdleAfterEmergencyFailureDoesNotSelfRetry(t *test
 }
 
 func TestStorage_MigrationTempDir_CrossPlatformResolutionAndTempStoreFile(t *testing.T) {
-	// 1. Windows temp dir resolution aligns with GetTempPathW and ignores POSIX SQLITE_TMPDIR unless PRAGMA overridden.
+	// 1. Windows temp dir resolution aligns with GetTempPathW, ignores POSIX SQLITE_TMPDIR unless PRAGMA overridden,
+	//    and normalizes Windows drive/slash/UNC paths identically across Windows and Linux hosts.
 	gotWin := resolveWindowsTempDirWith("", func() (string, error) { return `C:\WinTemp\FromGetTempPath\`, nil }, `C:\Fallback`)
 	if gotWin != `C:\WinTemp\FromGetTempPath` {
 		t.Fatalf("expected Windows GetTempPath resolution, got %s", gotWin)
@@ -1000,6 +1002,116 @@ func TestStorage_MigrationTempDir_CrossPlatformResolutionAndTempStoreFile(t *tes
 	gotWinPragma := resolveWindowsTempDirWith(`D:\ExplicitPragmaTemp\`, func() (string, error) { return `C:\WinTemp`, nil }, `C:\Fallback`)
 	if gotWinPragma != `D:\ExplicitPragmaTemp` {
 		t.Fatalf("expected PRAGMA temp_store_directory override on Windows, got %s", gotWinPragma)
+	}
+
+	winCases := []struct {
+		name      string
+		pragmaDir string
+		getTemp   func() (string, error)
+		fallback  string
+		want      string
+	}{
+		{
+			name:     "drive_root_backslash_preserved",
+			getTemp:  func() (string, error) { return `C:\`, nil },
+			fallback: `C:\Fallback`,
+			want:     `C:\`,
+		},
+		{
+			name:     "drive_root_slash_and_duplicate_separators",
+			getTemp:  func() (string, error) { return `C:///`, nil },
+			fallback: `C:\Fallback`,
+			want:     `C:\`,
+		},
+		{
+			name:     "drive_relative_path_normalized",
+			getTemp:  func() (string, error) { return `C:Temp\Sub\`, nil },
+			fallback: `C:\Fallback`,
+			want:     `C:Temp\Sub`,
+		},
+		{
+			name:     "mixed_separators_and_dot_segments",
+			getTemp:  func() (string, error) { return `C:/WinTemp/./Inner/../Final/`, nil },
+			fallback: `C:\Fallback`,
+			want:     `C:\WinTemp\Final`,
+		},
+		{
+			name:      "explicit_pragma_forward_slashes_overrides_gettemp",
+			pragmaDir: `E:/PragmaTemp/Sub\Dir/`,
+			getTemp:   func() (string, error) { return `C:\WinTemp\`, nil },
+			fallback:  `C:\Fallback`,
+			want:      `E:\PragmaTemp\Sub\Dir`,
+		},
+		{
+			name:      "explicit_pragma_drive_root_slash",
+			pragmaDir: `D:/`,
+			getTemp:   func() (string, error) { return `C:\WinTemp\`, nil },
+			fallback:  `C:\Fallback`,
+			want:      `D:\`,
+		},
+		{
+			name:     "unc_share_without_trailing_separator",
+			getTemp:  func() (string, error) { return `\\fileserver\temp`, nil },
+			fallback: `C:\Fallback`,
+			want:     `\\fileserver\temp`,
+		},
+		{
+			name:     "unc_share_root_trailing_separator_preserved",
+			getTemp:  func() (string, error) { return `\\fileserver\temp\`, nil },
+			fallback: `C:\Fallback`,
+			want:     `\\fileserver\temp\`,
+		},
+		{
+			name:      "unc_subdir_mixed_slashes_normalized",
+			pragmaDir: `//fileserver/share/sqlite/./tmp/../cache/`,
+			getTemp:   func() (string, error) { return `C:\WinTemp\`, nil },
+			fallback:  `C:\Fallback`,
+			want:      `\\fileserver\share\sqlite\cache`,
+		},
+		{
+			name:     "device_prefix_drive_path_normalized",
+			getTemp:  func() (string, error) { return `\\?\D:\OT\Temp\`, nil },
+			fallback: `C:\Fallback`,
+			want:     `\\?\D:\OT\Temp`,
+		},
+		{
+			name:     "device_prefix_drive_root_preserved",
+			getTemp:  func() (string, error) { return `\\?\D:\`, nil },
+			fallback: `C:\Fallback`,
+			want:     `\\?\D:\`,
+		},
+		{
+			name:      "whitespace_pragma_falls_back_to_gettemp",
+			pragmaDir: "   \t  ",
+			getTemp:   func() (string, error) { return `C:\WinTemp\Trimmed\`, nil },
+			fallback:  `C:\Fallback`,
+			want:      `C:\WinTemp\Trimmed`,
+		},
+		{
+			name:     "gettemp_error_uses_fallback",
+			getTemp:  func() (string, error) { return "", errors.New("GetTempPathW failed") },
+			fallback: `C:\Fallback`,
+			want:     `C:\Fallback`,
+		},
+	}
+	for _, tc := range winCases {
+		got := resolveWindowsTempDirWith(tc.pragmaDir, tc.getTemp, tc.fallback)
+		if got != tc.want {
+			t.Fatalf("case %s: resolveWindowsTempDirWith(%q) = %q, want %q", tc.name, tc.pragmaDir, got, tc.want)
+		}
+		if runtime.GOOS == "windows" {
+			rawInput := strings.TrimSpace(tc.pragmaDir)
+			if rawInput == "" && tc.getTemp != nil {
+				if p, err := tc.getTemp(); err == nil {
+					rawInput = strings.TrimSpace(p)
+				}
+			}
+			if rawInput != "" {
+				if stdClean := filepath.Clean(rawInput); got != stdClean {
+					t.Fatalf("case %s: diverged from Windows filepath.Clean(%q): got %q std=%q", tc.name, rawInput, got, stdClean)
+				}
+			}
+		}
 	}
 
 	// 2. Unix temp dir resolution checks PRAGMA -> SQLITE_TMPDIR -> TMPDIR -> /var/tmp -> /usr/tmp -> /tmp -> cwd -> fallback.
