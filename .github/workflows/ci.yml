@@ -103,7 +103,10 @@ jobs:
           tmp_log="$(mktemp)"
           trap 'rm -f "$tmp_log"' EXIT
           go test -count=1 -v -tags=yara_x ./agent/internal/detection/... | tee "$tmp_log"
-          ! grep -qE '\[no tests to run\]|warning: no tests to run' "$tmp_log"
+          if grep -qE '\[no tests to run\]|warning: no tests to run' "$tmp_log"; then
+            echo "Unexpected skipped or empty YARA-X detection test run" >&2
+            exit 1
+          fi
           grep -q '^--- PASS:' "$tmp_log"
 
       - name: Go Test (Native YARA-X Integration)
@@ -113,7 +116,10 @@ jobs:
           tmp_log="$(mktemp)"
           trap 'rm -f "$tmp_log"' EXIT
           go test -count=1 -v -tags=yara_x ./agent/internal/integration -run '^(TestWorkload_YaraX|TestYaraX_)' | tee "$tmp_log"
-          ! grep -qE '\[no tests to run\]|warning: no tests to run' "$tmp_log"
+          if grep -qE '\[no tests to run\]|warning: no tests to run' "$tmp_log"; then
+            echo "Unexpected skipped or empty YARA-X integration test run" >&2
+            exit 1
+          fi
           grep -q '^--- PASS:' "$tmp_log"
 
       - name: Go Test Race (Native YARA-X Detection/Integration)
@@ -130,7 +136,10 @@ jobs:
           tmp_log="$(mktemp)"
           trap 'rm -f "$tmp_log"' EXIT
           go test -count=1 -v -run='^TestMigrations$' ./server | tee "$tmp_log"
-          ! grep -qE '--- SKIP:|\[no tests to run\]' "$tmp_log"
+          if grep -qE '--- SKIP:|\[no tests to run\]' "$tmp_log"; then
+            echo "TestMigrations skipped or did not run" >&2
+            exit 1
+          fi
           grep -q '^--- PASS: TestMigrations' "$tmp_log"
         env:
           DATABASE_URL: "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable"
@@ -142,11 +151,17 @@ jobs:
           tmp_log="$(mktemp)"
           trap 'rm -f "$tmp_log"' EXIT
           go test -count=1 -v -run='^TestRepository_StreamGeneration_IdempotencyConflictConcurrencyAndTenantIsolation$' ./server/internal/db | tee "$tmp_log"
-          ! grep -qE '--- SKIP:|\[no tests to run\]' "$tmp_log"
+          if grep -qE '--- SKIP:|\[no tests to run\]' "$tmp_log"; then
+            echo "Repository stream-generation conflict test skipped or did not run" >&2
+            exit 1
+          fi
           grep -q '^--- PASS: TestRepository_StreamGeneration_IdempotencyConflictConcurrencyAndTenantIsolation' "$tmp_log"
           : > "$tmp_log"
           go test -count=1 -v -run='^(TestAsyncConflictQuarantine_PostgresAndValkeyEndToEnd|TestConsumer_PELRecovery_|TestConsumerShutdown)' ./server/internal/queue | tee "$tmp_log"
-          ! grep -qE '--- SKIP:|\[no tests to run\]' "$tmp_log"
+          if grep -qE '--- SKIP:|\[no tests to run\]' "$tmp_log"; then
+            echo "Queue conflict quarantine / PEL recovery test skipped or did not run" >&2
+            exit 1
+          fi
           grep -q '^--- PASS: TestAsyncConflictQuarantine_PostgresAndValkeyEndToEnd' "$tmp_log"
           grep -q '^--- PASS: TestConsumer_PELRecovery_SameWorkerWhileRunning' "$tmp_log"
           grep -q '^--- PASS: TestConsumer_PELRecovery_RestartDifferentConsumerAfterQuarantineFailure' "$tmp_log"

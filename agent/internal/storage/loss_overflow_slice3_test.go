@@ -1755,3 +1755,388 @@ func TestSlice3_Migration_PreSlice3LegacySidecarReconcilesIdempotently(t *testin
 		t.Fatalf("expected deterministic idempotent replay of legacy sidecar (still 11), got %d", sum2.ExternalQueueDroppedTotal)
 	}
 }
+
+func TestSlice3_Schema_Full98RowsRejectsAdditionalRawSQLInserts(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "s3_full98_raw_reject.db")
+	s := NewSQLiteStorage(dbPath, "", 5*1024*1024)
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	kinds := []string{
+		LossKindQuotaPruned, LossKindQuotaPrunedEvidence, LossKindQuotaPrunedFinding,
+		LossKindRejectedBeforeCommit, LossKindExternalQueueDrop, LossKindCollectorThrottled,
+		LossKindSaturatedOverflow,
+	}
+	sevs := []string{
+		LossSeverityDebug, LossSeverityInfo, LossSeverityWarning,
+		LossSeverityCritical, LossSeverityFatal, LossSeverityMixed, LossSeverityUnknown,
+	}
+
+	s.mu.Lock()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	if err != nil {
+		s.mu.Unlock()
+		t.Fatal(err)
+	}
+	for _, k := range kinds {
+		for _, sv := range sevs {
+			if _, _, err := upsertOverflowBucketTx(ctx, tx, s.deviceID, s.deviceID, k, sv, 1, 1, nil, false, ""); err != nil {
+				s.mu.Unlock()
+				t.Fatal(err)
+			}
+			if _, _, err := upsertOverflowBucketTx(ctx, tx, s.deviceID, "foreign-device", k, sv, 1, 1, nil, false, ""); err != nil {
+				s.mu.Unlock()
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		s.mu.Unlock()
+		t.Fatal(err)
+	}
+	s.mu.Unlock()
+
+	var rowCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM telemetry_loss_unattributed_overflow`).Scan(&rowCount); err != nil {
+		t.Fatal(err)
+	}
+	if rowCount != 98 {
+		t.Fatalf("expected 98 populated rows before raw rejection check, got %d", rowCount)
+	}
+
+	// Attempting raw SQL insertions with an additional distinct invalid combination or arbitrary 3rd device bucket/PK must fail.
+	extraBadInserts := []string{
+		`INSERT INTO telemetry_loss_unattributed_overflow (device_bucket, loss_kind, severity, device_id, event_count, distinct_streams_folded, device_attribution_lost) VALUES ('third-arbitrary-dev', 'QUOTA_PRUNED', 'INFO', 'third-arbitrary-dev', 1, 1, 1)`,
+		`INSERT INTO telemetry_loss_unattributed_overflow (device_bucket, loss_kind, severity, device_id, event_count, distinct_streams_folded, device_attribution_lost) VALUES ('ACTIVE_DEVICE', 'INVALID_99TH_KIND', 'INFO', 'other-dev', 1, 1, 0)`,
+		`INSERT INTO telemetry_loss_unattributed_overflow (device_bucket, loss_kind, severity, device_id, event_count, distinct_streams_folded, device_attribution_lost) VALUES ('__GLOBAL_DEVICE_OVERFLOW__', 'SATURATED_OVERFLOW', 'INVALID_99TH_SEV', '__GLOBAL_DEVICE_OVERFLOW__', 1, 1, 1)`,
+		`INSERT INTO telemetry_loss_unattributed_overflow (device_bucket, loss_kind, severity, device_id, event_count, distinct_streams_folded, device_attribution_lost) VALUES ('ACTIVE_DEVICE', 'QUOTA_PRUNED', 'INFO', 'second-active-dev', 1, 1, 0)`,
+		`INSERT INTO telemetry_loss_unattributed_overflow (device_bucket, loss_kind, severity, device_id, event_count, distinct_streams_folded, device_attribution_lost) VALUES ('__GLOBAL_DEVICE_OVERFLOW__', 'SATURATED_OVERFLOW', 'UNKNOWN', '__GLOBAL_DEVICE_OVERFLOW__', 1, 1, 1)`,
+	}
+	for i, stmt := range extraBadInserts {
+		if _, err := s.db.ExecContext(ctx, stmt); err == nil {
+			t.Fatalf("expected SQLite rejection on full 98-row table for extra insert #%d: %s", i, stmt)
+		}
+	}
+
+	var afterCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM telemetry_loss_unattributed_overflow`).Scan(&afterCount); err != nil {
+		t.Fatal(err)
+	}
+	if afterCount != 98 {
+		t.Fatalf("expected overflow row count to remain strictly 98 after rejected inserts, got %d", afterCount)
+	}
+}
+
+func TestSlice3_Migration_ConservesTotalCountsIncludingFoldedHistoricalDevices(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "s3_mig_conserve_total.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeDev := makeValidUUID(77007)
+	// Legacy counters match exact legacy row sums:
+	// - dropped_total: 5 (range active) + 3 (overflow active QUOTA_PRUNED) + 4 (overflow hist-1 QUOTA_PRUNED) + 6 (overflow unknown QUOTA_PRUNED) = 18
+	// - collector_throttled_total: 9 (rollup active) + 7 (range foreign-dev-9) = 16
+	// - external_queue_dropped_total: 8 (rollup empty-device) + 10 (overflow hist-dev-2) = 18
+	// Total pre-migration ledger rows = 5 + 7 + 9 + 8 + 3 + 4 + 6 + 10 = 52.
+	setupSQL := `
+		CREATE TABLE agent_state (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			device_id TEXT NOT NULL,
+			next_seq_no INTEGER NOT NULL DEFAULT 1,
+			dropped_total INTEGER NOT NULL DEFAULT 18,
+			dropped_info INTEGER NOT NULL DEFAULT 18,
+			external_queue_dropped_total INTEGER NOT NULL DEFAULT 18,
+			collector_throttled_total INTEGER NOT NULL DEFAULT 16
+		);
+		INSERT INTO agent_state (id, device_id, next_seq_no, dropped_total, dropped_info, external_queue_dropped_total, collector_throttled_total)
+		VALUES (1, ?, 1, 18, 18, 18, 16);
+		CREATE TABLE telemetry_loss_ranges (
+			range_id INTEGER PRIMARY KEY AUTOINCREMENT,
+			device_id TEXT NOT NULL, tenant_id TEXT NOT NULL, source TEXT NOT NULL, loss_kind TEXT NOT NULL, severity TEXT NOT NULL,
+			seq_start INTEGER NOT NULL, seq_end INTEGER NOT NULL, event_count INTEGER NOT NULL, last_event_id TEXT NOT NULL,
+			loss_reason TEXT NOT NULL, related_finding_ids TEXT NOT NULL DEFAULT '[]', finding_ids_truncated INTEGER NOT NULL DEFAULT 0,
+			saturated_overflow INTEGER NOT NULL DEFAULT 0, first_occurred_at DATETIME DEFAULT CURRENT_TIMESTAMP, last_occurred_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE TABLE telemetry_loss_attribution_rollups (
+			device_id TEXT NOT NULL, tenant_id TEXT NOT NULL, source TEXT NOT NULL, loss_kind TEXT NOT NULL, severity TEXT NOT NULL,
+			seq_start INTEGER NOT NULL, seq_end INTEGER NOT NULL, event_count INTEGER NOT NULL, last_event_id TEXT NOT NULL,
+			loss_reason TEXT NOT NULL, related_finding_ids TEXT NOT NULL DEFAULT '[]', finding_ids_truncated INTEGER NOT NULL DEFAULT 0,
+			first_occurred_at DATETIME DEFAULT CURRENT_TIMESTAMP, last_occurred_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (device_id, tenant_id, source, loss_kind, severity)
+		);
+		CREATE TABLE telemetry_loss_unattributed_overflow (
+			device_id TEXT NOT NULL, loss_kind TEXT NOT NULL, severity TEXT NOT NULL,
+			event_count INTEGER NOT NULL, distinct_streams_folded INTEGER NOT NULL,
+			related_finding_ids TEXT NOT NULL DEFAULT '[]', finding_ids_truncated INTEGER NOT NULL DEFAULT 0,
+			first_occurred_at DATETIME DEFAULT CURRENT_TIMESTAMP, last_occurred_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (device_id, loss_kind, severity)
+		);
+		INSERT INTO telemetry_loss_ranges (device_id, tenant_id, source, loss_kind, severity, seq_start, seq_end, event_count, last_event_id, loss_reason)
+		VALUES (?, 't-a', 'src-a', 'QUOTA_PRUNED', 'INFO', 1, 5, 5, 'e5', 'quota'),
+		       ('foreign-dev-9', 't-f', 'src-f', 'COLLECTOR_THROTTLED', 'WARNING', 1, 7, 7, 'e7', 'throttle');
+		INSERT INTO telemetry_loss_attribution_rollups (device_id, tenant_id, source, loss_kind, severity, seq_start, seq_end, event_count, last_event_id, loss_reason)
+		VALUES (?, 't-r', 'src-r', 'COLLECTOR_THROTTLED', 'INFO', 1, 9, 9, 'e9', 'throttle'),
+		       ('', 't-x', 'src-x', 'EXTERNAL_QUEUE_DROP', 'INFO', 0, 0, 8, 'ex1', 'ext_q');
+		INSERT INTO telemetry_loss_unattributed_overflow (device_id, loss_kind, severity, event_count, distinct_streams_folded)
+		VALUES (?, 'QUOTA_PRUNED', 'INFO', 3, 1),
+		       ('hist-dev-1', 'QUOTA_PRUNED', 'INFO', 4, 2),
+		       ('unknown', 'QUOTA_PRUNED', 'INFO', 6, 1),
+		       ('hist-dev-2', 'EXTERNAL_QUEUE_DROP', 'INFO', 10, 3);
+	`
+	if _, err := rawDB.ExecContext(ctx, setupSQL, activeDev, activeDev, activeDev, activeDev); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	s := NewSQLiteStorage(dbPath, "", 5*1024*1024)
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := s.InspectLossSummary(ctx)
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if sumLossLedger(sum) != 52 || sumAgentStateLossCounters(sum) != 52 {
+		s.Close()
+		t.Fatalf("expected post-migration total conservation sumLossLedger == sumAgentStateLossCounters == 52, got ledger=%d state=%d (%+v)",
+			sumLossLedger(sum), sumAgentStateLossCounters(sum), sum)
+	}
+	if !sum.DeviceAttributionLost || len(sum.Ranges) != 1 || len(sum.AttributionRollups) != 1 {
+		s.Close()
+		t.Fatalf("expected active range + active rollup retained and foreign/historical folded to global, got ranges=%d rollups=%d ov=%+v",
+			len(sum.Ranges), len(sum.AttributionRollups), sum.UnattributedOverflow)
+	}
+	var gotActiveQP, gotGlobalQP, gotGlobalThrottle, gotGlobalExt int64
+	for _, ov := range sum.UnattributedOverflow {
+		switch {
+		case ov.DeviceBucket == LossDeviceBucketActive && ov.LossKind == LossKindQuotaPruned:
+			gotActiveQP = ov.EventCount
+		case ov.DeviceBucket == LossDeviceBucketGlobal && ov.LossKind == LossKindQuotaPruned:
+			gotGlobalQP = ov.EventCount
+		case ov.DeviceBucket == LossDeviceBucketGlobal && ov.LossKind == LossKindCollectorThrottled:
+			gotGlobalThrottle = ov.EventCount
+		case ov.DeviceBucket == LossDeviceBucketGlobal && ov.LossKind == LossKindExternalQueueDrop:
+			gotGlobalExt = ov.EventCount
+		default:
+			s.Close()
+			t.Fatalf("unexpected overflow bucket row after migration: %+v", ov)
+		}
+	}
+	if gotActiveQP != 3 || gotGlobalQP != 10 || gotGlobalThrottle != 7 || gotGlobalExt != 18 {
+		s.Close()
+		t.Fatalf("unexpected folded overflow totals activeQP=%d globalQP=%d globalThrottle=%d globalExt=%d",
+			gotActiveQP, gotGlobalQP, gotGlobalThrottle, gotGlobalExt)
+	}
+	_ = s.Close()
+
+	// Idempotent restart on already-migrated DB must preserve exact same totals.
+	s2 := NewSQLiteStorage(dbPath, "", 5*1024*1024)
+	if err := s2.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	sum2, err := s2.InspectLossSummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sumLossLedger(sum2) != 52 || sumAgentStateLossCounters(sum2) != 52 {
+		t.Fatalf("expected idempotent conservation=52 on restart, got ledger=%d state=%d",
+			sumLossLedger(sum2), sumAgentStateLossCounters(sum2))
+	}
+}
+
+func TestSlice3_Attribution_DeviceRotationPreservesAllLedgersWithoutFalseAttribution(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "s3_rotate_all_ledgers.db")
+	s := NewSQLiteStorage(dbPath, "", 5*1024*1024)
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	oldDeviceID := s.deviceID
+
+	// Populate all three ledgers under oldDeviceID:
+	// 257 distinct valid streams fill 256 rows in telemetry_loss_ranges and promote 1 oldest stream into telemetry_loss_attribution_rollups.
+	initialStreams := make([]interfaces.ExternalLossRecord, 0, 257)
+	for i := 0; i < 257; i++ {
+		initialStreams = append(initialStreams, interfaces.ExternalLossRecord{
+			DeviceID: oldDeviceID,
+			TenantID: "t-rot",
+			Source:   fmt.Sprintf("pre-src-%03d", i),
+			LossKind: LossKindExternalQueueDrop,
+			Severity: "INFO",
+			Count:    1,
+		})
+	}
+	if err := s.RecordExternalLossBatch(ctx, initialStreams); err != nil {
+		t.Fatal(err)
+	}
+	// Add ACTIVE_DEVICE overflow under oldDeviceID.
+	if err := s.RecordExternalLossBatch(ctx, []interfaces.ExternalLossRecord{
+		{
+			DeviceID: oldDeviceID,
+			Source:   queueBucketOverflowSource,
+			LossKind: LossKindExternalQueueDrop,
+			Severity: "INFO",
+			Count:    11,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Use a lexicographically greater active device ID so same-second rollup eviction ties still evict older device rows first.
+	newDeviceID := "rotated-device-new-001"
+	if err := s.RotateActiveDeviceID(ctx, newDeviceID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify immediately after rotation: old Ranges (256), Rollups (1), and folded Overflow (11) preserve totals & old/global attribution.
+	sumAfterRot, err := s.InspectLossSummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sumAfterRot.Ranges) != 256 || len(sumAfterRot.AttributionRollups) != 1 || !sumAfterRot.DeviceAttributionLost {
+		t.Fatalf("unexpected ledger state after rotation: ranges=%d rollups=%d devLost=%v",
+			len(sumAfterRot.Ranges), len(sumAfterRot.AttributionRollups), sumAfterRot.DeviceAttributionLost)
+	}
+	for _, r := range sumAfterRot.Ranges {
+		if r.DeviceID != oldDeviceID {
+			t.Fatalf("existing range row gained false attribution to %s instead of %s", r.DeviceID, oldDeviceID)
+		}
+	}
+	for _, ar := range sumAfterRot.AttributionRollups {
+		if ar.DeviceID != oldDeviceID {
+			t.Fatalf("existing rollup row gained false attribution to %s instead of %s", ar.DeviceID, oldDeviceID)
+		}
+	}
+	if len(sumAfterRot.UnattributedOverflow) != 1 ||
+		sumAfterRot.UnattributedOverflow[0].DeviceBucket != LossDeviceBucketGlobal ||
+		sumAfterRot.UnattributedOverflow[0].EventCount != 11 {
+		t.Fatalf("expected old ACTIVE_DEVICE overflow folded to __GLOBAL_DEVICE_OVERFLOW__=11, got %+v", sumAfterRot.UnattributedOverflow)
+	}
+
+	// Now write 257+ new streams + new ACTIVE_DEVICE overflow under newDeviceID, forcing all 256 oldDeviceID ranges into
+	// rollups and pushing oldDeviceID's historical rollup into overflow -> must fold to __GLOBAL_DEVICE_OVERFLOW__, NEVER ACTIVE_DEVICE(newDeviceID).
+	postStreams := make([]interfaces.ExternalLossRecord, 0, 260)
+	for i := 0; i < 260; i++ {
+		postStreams = append(postStreams, interfaces.ExternalLossRecord{
+			DeviceID: newDeviceID,
+			TenantID: "t-new",
+			Source:   fmt.Sprintf("new-src-%03d", i),
+			LossKind: LossKindExternalQueueDrop,
+			Severity: "INFO",
+			Count:    1,
+		})
+	}
+	postStreams = append(postStreams, interfaces.ExternalLossRecord{
+		DeviceID: newDeviceID,
+		Source:   queueBucketOverflowSource,
+		LossKind: LossKindExternalQueueDrop,
+		Severity: "INFO",
+		Count:    5,
+	})
+	if err := s.RecordExternalLossBatch(ctx, postStreams); err != nil {
+		t.Fatal(err)
+	}
+
+	sumFinal, err := s.InspectLossSummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTotal := int64(257 + 11 + 260 + 5)
+	if sumLossLedger(sumFinal) != wantTotal || sumAgentStateLossCounters(sumFinal) != wantTotal {
+		t.Fatalf("expected conserved total=%d across rotation and subsequent compaction, got ledger=%d state=%d",
+			wantTotal, sumLossLedger(sumFinal), sumAgentStateLossCounters(sumFinal))
+	}
+	var gotGlobal, gotNewActive int64
+	for _, ov := range sumFinal.UnattributedOverflow {
+		switch ov.DeviceBucket {
+		case LossDeviceBucketGlobal:
+			gotGlobal += ov.EventCount
+		case LossDeviceBucketActive:
+			if ov.DeviceID != newDeviceID {
+				t.Fatalf("ACTIVE_DEVICE row has wrong device_id %s (want %s)", ov.DeviceID, newDeviceID)
+			}
+			gotNewActive += ov.EventCount
+		}
+	}
+	// Historical oldDeviceID rollup(s) that overflowed must be in __GLOBAL_DEVICE_OVERFLOW__ (>= 12: original 11 folded + at least the oldest oldDeviceID rollup),
+	// while ACTIVE_DEVICE holds strictly newDeviceID overflow (5) without inheriting any oldDeviceID events.
+	if gotNewActive != 5 || gotGlobal < 12 {
+		t.Fatalf("expected new ACTIVE_DEVICE=5 and global >= 12 (no oldDeviceID contamination), got newActive=%d global=%d",
+			gotNewActive, gotGlobal)
+	}
+}
+
+func TestSlice3_Bridge_ReportEmptyLossKindCompatibilityVsDirectBatchCanonicalization(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "s3_bridge_compat_vs_direct.db")
+	s := NewSQLiteStorage(dbPath, "", 5*1024*1024)
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// 1. Documented compatibility: ReportExternalDrop with omitted LossKind ("") defaults to EXTERNAL_QUEUE_DROP
+	//    for existing queue-drop callers, whereas non-empty unlisted LossKind canonicalizes to SATURATED_OVERFLOW.
+	bridge := NewExternalLossBridge(s, dbPath+".queue_loss_unrecorded.json")
+	bridge.ReportExternalDrop(interfaces.ExternalLossRecord{
+		TenantID: "t-compat",
+		Source:   "eventqueue",
+		Severity: "INFO",
+		LossKind: "",
+		Count:    4,
+	})
+	bridge.ReportExternalDrop(interfaces.ExternalLossRecord{
+		TenantID: "t-compat",
+		Source:   "custom_collector",
+		Severity: "INFO",
+		LossKind: "UNLISTED_BRIDGE_KIND",
+		Count:    6,
+	})
+	if err := bridge.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Direct RecordExternalLossBatch canonicalizes BOTH empty "" and unknown LossKind to SATURATED_OVERFLOW.
+	if err := s.RecordExternalLossBatch(ctx, []interfaces.ExternalLossRecord{
+		{
+			TenantID: "t-direct",
+			Source:   "direct_empty",
+			Severity: "WARNING",
+			LossKind: "",
+			Count:    3,
+		},
+		{
+			TenantID: "t-direct",
+			Source:   "direct_unknown",
+			Severity: "TRACE_CUSTOM",
+			LossKind: "UNLISTED_DIRECT_KIND",
+			Count:    5,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := s.InspectLossSummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.ExternalQueueDroppedTotal != 4 || sum.SaturatedOverflowTotal != 14 {
+		t.Fatalf("expected ExternalQueueDroppedTotal=4 (bridge omitted) and SaturatedOverflowTotal=14 (6 bridge unknown + 3 direct empty + 5 direct unknown), got ext=%d sat=%d",
+			sum.ExternalQueueDroppedTotal, sum.SaturatedOverflowTotal)
+	}
+	if sumLossLedger(sum) != 18 || sumAgentStateLossCounters(sum) != 18 {
+		t.Fatalf("expected conserved total=18, got ledger=%d state=%d",
+			sumLossLedger(sum), sumAgentStateLossCounters(sum))
+	}
+}
