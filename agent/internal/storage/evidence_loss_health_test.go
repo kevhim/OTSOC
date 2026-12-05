@@ -726,7 +726,9 @@ func TestStorage_ScanStatus_SustainedQuotaPressureReclaimsOldInfo(t *testing.T) 
 	}
 
 	// Now issue sustained StoreScanStatus writes (with NO further Store calls).
-	largeReason := strings.Repeat("rule-eval-note-", 40)
+	reason1 := "rule-eval-note-1-" + strings.Repeat("a", 183)
+	reason2 := "rule-eval-note-2-" + strings.Repeat("b", 183)
+	reason3 := "rule-eval-note-3-" + strings.Repeat("c", 183)
 	for i := 1; i <= 250; i++ {
 		status := "COMPLETE_NO_FINDINGS"
 		if i%25 == 0 {
@@ -739,7 +741,7 @@ func TestStorage_ScanStatus_SustainedQuotaPressureReclaimsOldInfo(t *testing.T) 
 			TotalRules:     64,
 			RulesEvaluated: 64,
 			FindingsCount:  map[string]int{"COMPLETE_WITH_FINDINGS": 1}[status],
-			PartialReasons: []string{largeReason},
+			PartialReasons: []string{reason1, reason2, reason3},
 			DurationMS:     4,
 		})
 		if err != nil {
