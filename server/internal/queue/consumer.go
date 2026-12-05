@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -69,7 +70,11 @@ func (c *Consumer) Start(ctx context.Context) error {
 	}
 
 	// 1. Recover pending messages continuously in background
+	var recWG sync.WaitGroup
+	defer recWG.Wait()
+	recWG.Add(1)
 	go func() {
+		defer recWG.Done()
 		ticker := time.NewTicker(recInterval)
 		defer ticker.Stop()
 		for {

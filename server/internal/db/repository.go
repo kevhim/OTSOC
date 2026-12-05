@@ -96,9 +96,17 @@ type QuarantinedConflictEvent struct {
 }
 
 type Repository struct {
-	pool              *pgxpool.Pool
-	quarantineKey     []byte
-	requireEncryption bool
+	pool                       *pgxpool.Pool
+	quarantineKey              []byte
+	requireEncryption          bool
+	testBeforeScanStatusCommit func() error
+}
+
+func (r *Repository) invokeScanStatusBeforeCommitHook() error {
+	if r != nil && r.testBeforeScanStatusCommit != nil {
+		return r.testBeforeScanStatusCommit()
+	}
+	return nil
 }
 
 func NewRepository(pool *pgxpool.Pool) *Repository {

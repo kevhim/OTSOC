@@ -44,6 +44,7 @@ type SQLiteStorage struct {
 	healthTracker   *storageHealthTracker
 	migrationStatus MigrationStatus
 	sequenceBounds  SequenceLedgerBounds
+	statusRetention ProtectedStatusRetentionConfig
 
 	maintenanceCancel context.CancelFunc
 	maintenanceWg     sync.WaitGroup
@@ -55,6 +56,7 @@ type SQLiteStorage struct {
 	testFaultInjectIdentityCommit          func() error                 // unexported test hook
 	testFaultInjectResetCommit             func() error                 // unexported test hook
 	testFaultInjectScanStatusCommit        func() error                 // unexported test hook
+	testFaultInjectAckStatusCommit         func() error                 // unexported test hook
 	testFaultInjectWatermarkCommit         func() error                 // unexported test hook
 	testFaultInjectSequenceMigrationCommit func() error                 // unexported test hook
 	testFaultInjectLossMigrationCommit     func() error                 // unexported test hook
@@ -305,6 +307,9 @@ CREATE TABLE IF NOT EXISTS detection_scan_status (
     status_id TEXT PRIMARY KEY,
     source_event_id TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
+    device_id TEXT NOT NULL DEFAULT '',
+    stream_generation_id TEXT NOT NULL DEFAULT '',
+    source_seq_no INTEGER NOT NULL DEFAULT 0 CHECK (source_seq_no >= 0),
     scan_status TEXT NOT NULL,
     total_rules INTEGER NOT NULL,
     rules_evaluated INTEGER NOT NULL,
@@ -314,6 +319,22 @@ CREATE TABLE IF NOT EXISTS detection_scan_status (
     partial_reasons TEXT NOT NULL,
     errors TEXT NOT NULL,
     duration_ms INTEGER NOT NULL,
+    status_acked INTEGER NOT NULL DEFAULT 0 CHECK (status_acked IN (0, 1)),
+    status_acked_at DATETIME,
+    transport_attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (transport_attempt_count >= 0),
+    next_transport_attempt_at DATETIME,
+    last_transport_error TEXT NOT NULL DEFAULT '',
+    transport_conflict INTEGER NOT NULL DEFAULT 0 CHECK (transport_conflict IN (0, 1)),
+    transport_conflict_reason TEXT NOT NULL DEFAULT '',
+    transport_state TEXT NOT NULL DEFAULT 'PENDING' CHECK (transport_state IN (
+        'PENDING',
+        'RETRY_WAIT',
+        'RETRY_EXHAUSTED',
+        'CONFLICT',
+        'PERMANENT_OVERSIZED',
+        'PERMANENT_REJECTED',
+        'ACKED'
+    )),
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(tenant_id, source_event_id)
 );
@@ -380,6 +401,12 @@ DROP INDEX IF EXISTS idx_detection_scan_status_lookup;
 		s.db.Close()
 		s.db = nil
 		return fmt.Errorf("failed to migrate sequence disposition ledger: %w", err)
+	}
+
+	if err := s.ensureDetectionScanStatusSchemaLocked(ctx); err != nil {
+		s.db.Close()
+		s.db = nil
+		return fmt.Errorf("failed to upgrade detection_scan_status schema: %w", err)
 	}
 
 	if err := s.migrateLossLedgerSchemaLocked(ctx); err != nil {
@@ -1045,18 +1072,63 @@ func (s *SQLiteStorage) StoreScanStatus(ctx context.Context, rec *interfaces.Sca
 	}
 
 	statusID := deterministicScanStatusID(rec.TenantID, rec.SourceEventID)
+	resolvedDev, resolvedGen, resolvedSeq := rec.DeviceID, rec.StreamGenerationID, rec.SeqNo
+	if target.hasStream {
+		resolvedDev = target.deviceID
+		resolvedGen = target.streamGenID
+		resolvedSeq = target.seqNo
+	}
+
+	// Enforce explicit payload bounds before commit without silently truncating Errors or PartialReasons.
+	boundsCandidate := &events.DurableScanStatus{
+		StatusID:           statusID,
+		TenantID:           rec.TenantID,
+		DeviceID:           resolvedDev,
+		StreamGenerationID: resolvedGen,
+		SourceEventID:      rec.SourceEventID,
+		SourceSeqNo:        resolvedSeq,
+		ScanStatus:         rec.Status,
+		TotalRules:         rec.TotalRules,
+		RulesEvaluated:     rec.RulesEvaluated,
+		RulesSkipped:       rec.RulesSkipped,
+		RulesTimedOut:      rec.RulesTimedOut,
+		FindingsCount:      rec.FindingsCount,
+		PartialReasons:     partialReasons,
+		Errors:             errs,
+		DurationMS:         rec.DurationMS,
+	}
+	if boundsErr := boundsCandidate.CheckBounds(); boundsErr != nil {
+		pendingSignals = append(pendingSignals, health.Signal{
+			Type:       health.SignalTypeStorageRejected,
+			State:      health.StorageStateRejected,
+			Message:    fmt.Sprintf("scan status for event %s (%s) rejected before commit: %v", rec.SourceEventID, rec.TenantID, boundsErr),
+			OccurredAt: time.Now().UTC(),
+			Metadata: map[string]interface{}{
+				"rejection_cause":       "scan_status_oversized",
+				"tenant_id":             rec.TenantID,
+				"source_event_id":       rec.SourceEventID,
+				"errors_count":          len(errs),
+				"partial_reasons_count": len(partialReasons),
+				"errors_json_bytes":     len(errorsJSONBytes),
+				"partial_json_bytes":    len(partialJSONBytes),
+			},
+		})
+		return fmt.Errorf("%w: %w", ErrStoreFailedBeforeCommit, boundsErr)
+	}
 
 	// Fast idempotency check before invoking quota pruning/emergency state updates.
-	var prevStatus, prevPartial, prevErrs string
+	var prevStatus, prevPartial, prevErrs, prevDev, prevGen string
 	var prevTotal, prevEval, prevSkip, prevTO, prevFindings int
-	var prevDurMS int64
+	var prevSeq, prevDurMS int64
 	existErr := s.db.QueryRowContext(ctx, `
 		SELECT scan_status, total_rules, rules_evaluated, rules_skipped, rules_timed_out,
-		       findings_count, partial_reasons, errors, duration_ms
+		       findings_count, partial_reasons, errors, duration_ms,
+		       COALESCE(device_id, ''), COALESCE(stream_generation_id, ''), COALESCE(source_seq_no, 0)
 		FROM detection_scan_status
 		WHERE tenant_id = ? AND source_event_id = ?
 	`, rec.TenantID, rec.SourceEventID).Scan(
-		&prevStatus, &prevTotal, &prevEval, &prevSkip, &prevTO, &prevFindings, &prevPartial, &prevErrs, &prevDurMS,
+		&prevStatus, &prevTotal, &prevEval, &prevSkip, &prevTO, &prevFindings,
+		&prevPartial, &prevErrs, &prevDurMS, &prevDev, &prevGen, &prevSeq,
 	)
 	if existErr == nil {
 		if prevStatus == rec.Status &&
@@ -1067,7 +1139,10 @@ func (s *SQLiteStorage) StoreScanStatus(ctx context.Context, rec *interfaces.Sca
 			prevFindings == rec.FindingsCount &&
 			prevPartial == string(partialJSONBytes) &&
 			prevErrs == string(errorsJSONBytes) &&
-			prevDurMS == rec.DurationMS {
+			prevDurMS == rec.DurationMS &&
+			prevDev == resolvedDev &&
+			prevGen == resolvedGen &&
+			prevSeq == resolvedSeq {
 			ledgerDone := true
 			if target.hasStream {
 				var curDisp string
@@ -1131,13 +1206,30 @@ func (s *SQLiteStorage) StoreScanStatus(ctx context.Context, rec *interfaces.Sca
 	}
 	defer tx.Rollback()
 
-	_, err = tx.ExecContext(ctx, `
+	unchangedPayloadPred := `
+				(excluded.device_id = '' OR detection_scan_status.device_id = excluded.device_id)
+				 AND (excluded.stream_generation_id = '' OR detection_scan_status.stream_generation_id = excluded.stream_generation_id)
+				 AND (excluded.source_seq_no <= 0 OR detection_scan_status.source_seq_no = excluded.source_seq_no)
+				 AND detection_scan_status.scan_status = excluded.scan_status
+				 AND detection_scan_status.total_rules = excluded.total_rules
+				 AND detection_scan_status.rules_evaluated = excluded.rules_evaluated
+				 AND detection_scan_status.rules_skipped = excluded.rules_skipped
+				 AND detection_scan_status.rules_timed_out = excluded.rules_timed_out
+				 AND detection_scan_status.findings_count = excluded.findings_count
+				 AND detection_scan_status.partial_reasons = excluded.partial_reasons
+				 AND detection_scan_status.errors = excluded.errors
+				 AND detection_scan_status.duration_ms = excluded.duration_ms`
+	upsertSQL := fmt.Sprintf(`
 		INSERT INTO detection_scan_status (
-			status_id, source_event_id, tenant_id, scan_status,
-			total_rules, rules_evaluated, rules_skipped, rules_timed_out,
+			status_id, source_event_id, tenant_id,
+			device_id, stream_generation_id, source_seq_no,
+			scan_status, total_rules, rules_evaluated, rules_skipped, rules_timed_out,
 			findings_count, partial_reasons, errors, duration_ms, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(tenant_id, source_event_id) DO UPDATE SET
+			device_id = CASE WHEN excluded.device_id != '' THEN excluded.device_id ELSE detection_scan_status.device_id END,
+			stream_generation_id = CASE WHEN excluded.stream_generation_id != '' THEN excluded.stream_generation_id ELSE detection_scan_status.stream_generation_id END,
+			source_seq_no = CASE WHEN excluded.source_seq_no > 0 THEN excluded.source_seq_no ELSE detection_scan_status.source_seq_no END,
 			scan_status = excluded.scan_status,
 			total_rules = excluded.total_rules,
 			rules_evaluated = excluded.rules_evaluated,
@@ -1147,11 +1239,24 @@ func (s *SQLiteStorage) StoreScanStatus(ctx context.Context, rec *interfaces.Sca
 			partial_reasons = excluded.partial_reasons,
 			errors = excluded.errors,
 			duration_ms = excluded.duration_ms,
+			status_acked = CASE WHEN %[1]s THEN detection_scan_status.status_acked ELSE 0 END,
+			status_acked_at = CASE WHEN %[1]s THEN detection_scan_status.status_acked_at ELSE NULL END,
+			transport_attempt_count = CASE WHEN %[1]s THEN detection_scan_status.transport_attempt_count ELSE 0 END,
+			next_transport_attempt_at = CASE WHEN %[1]s THEN detection_scan_status.next_transport_attempt_at ELSE NULL END,
+			last_transport_error = CASE WHEN %[1]s THEN detection_scan_status.last_transport_error ELSE '' END,
+			transport_conflict = CASE WHEN %[1]s THEN detection_scan_status.transport_conflict ELSE 0 END,
+			transport_conflict_reason = CASE WHEN %[1]s THEN detection_scan_status.transport_conflict_reason ELSE '' END,
+			transport_state = CASE WHEN %[1]s THEN detection_scan_status.transport_state ELSE 'PENDING' END,
 			created_at = CURRENT_TIMESTAMP;
-	`,
+	`, unchangedPayloadPred)
+
+	_, err = tx.ExecContext(ctx, upsertSQL,
 		statusID,
 		rec.SourceEventID,
 		rec.TenantID,
+		resolvedDev,
+		resolvedGen,
+		resolvedSeq,
 		rec.Status,
 		rec.TotalRules,
 		rec.RulesEvaluated,
@@ -1196,50 +1301,14 @@ func (s *SQLiteStorage) GetScanStatusRecord(ctx context.Context, tenantID, sourc
 		return nil, errors.New("DEGRADED_STORAGE: DB not initialized")
 	}
 
-	var statusStr, partialJSON, errsJSON string
-	var totalRules, evalRules, skipRules, toRules, findingsCount int
-	var durMS int64
-	err := s.db.QueryRowContext(ctx, `
-		SELECT scan_status, total_rules, rules_evaluated, rules_skipped, rules_timed_out,
-		       findings_count, partial_reasons, errors, duration_ms
-		FROM detection_scan_status
-		WHERE tenant_id = ? AND source_event_id = ?
-	`, tenantID, sourceEventID).Scan(
-		&statusStr, &totalRules, &evalRules, &skipRules, &toRules, &findingsCount, &partialJSON, &errsJSON, &durMS,
-	)
+	lookup, err := s.lookupScanStatusLocked(ctx, tenantID, sourceEventID)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, interfaces.ErrScanStatusNotFound
-		}
-		return nil, fmt.Errorf("failed to query scan status: %w", err)
+		return nil, err
 	}
-
-	partialReasons := []string{}
-	if partialJSON != "" {
-		if err := json.Unmarshal([]byte(partialJSON), &partialReasons); err != nil {
-			return nil, fmt.Errorf("failed to decode partial_reasons JSON: %w", err)
-		}
+	if lookup.Outcome == interfaces.ScanStatusOutcomeFound && lookup.Record != nil {
+		return lookup.Record, nil
 	}
-	errs := []string{}
-	if errsJSON != "" {
-		if err := json.Unmarshal([]byte(errsJSON), &errs); err != nil {
-			return nil, fmt.Errorf("failed to decode errors JSON: %w", err)
-		}
-	}
-
-	return &interfaces.ScanStatusRecord{
-		Status:         statusStr,
-		SourceEventID:  sourceEventID,
-		TenantID:       tenantID,
-		TotalRules:     totalRules,
-		RulesEvaluated: evalRules,
-		RulesSkipped:   skipRules,
-		RulesTimedOut:  toRules,
-		FindingsCount:  findingsCount,
-		PartialReasons: partialReasons,
-		DurationMS:     durMS,
-		Errors:         errs,
-	}, nil
+	return nil, scanStatusErrorFromLookup(lookup)
 }
 
 type storageFootprint struct {

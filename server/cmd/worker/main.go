@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -44,9 +45,10 @@ func main() {
 		log.Fatalf("Repository Init Error: %v", err)
 	}
 
-	// 3. Initialize Consumer
+	// 3. Initialize Consumers (telemetry events + optional async scan-status stream)
 	hostname, _ := os.Hostname()
 	consumer := queue.NewConsumer(rdb, repo, "ot_events_stream", "worker_group", hostname)
+	statusConsumer := queue.NewScanStatusConsumer(rdb, repo, queue.DefaultScanStatusStream, queue.DefaultScanStatusConsumerGroup, hostname)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -57,19 +59,56 @@ func main() {
 
 	go func() {
 		<-quit
-		log.Println("Shutdown signal received, stopping consumer gracefully...")
-		cancel() // This tells the consumer loop to stop accepting new work and exit
+		log.Println("Shutdown signal received, stopping consumers gracefully...")
+		cancel() // This tells both consumer loops to stop accepting new work and exit
 	}()
 
-	// 4. Start processing
-	if err := consumer.Start(ctx); err != nil {
+	// 4. Start processing both streams safely under graceful shutdown
+	if err := runConsumers(ctx, cancel, consumer, statusConsumer); err != nil {
+		rdb.Close()
+		dbpool.Close()
 		log.Fatalf("Consumer encountered fatal error: %v", err)
 	}
 
-	// The context cancellation ensures that in-flight items will attempt to finish
-	// rapidly if they obey context, and the consumer loop will exit safely without ACKing partially completed work.
-
-	// Adding small sleep for pending database ops to wrap up cleanly if needed
-	time.Sleep(1 * time.Second)
 	log.Println("Worker exited gracefully.")
+}
+
+func runConsumers(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	consumer *queue.Consumer,
+	statusConsumer *queue.ScanStatusConsumer,
+) error {
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if err := consumer.Start(ctx); err != nil {
+			errCh <- err
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if err := statusConsumer.Start(ctx); err != nil {
+			errCh <- err
+		}
+	}()
+
+	go func() {
+		wg.Wait()
+		close(errCh)
+	}()
+
+	var firstErr error
+	for err := range errCh {
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			cancel()
+		}
+	}
+	return firstErr
 }

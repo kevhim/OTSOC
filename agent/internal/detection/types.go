@@ -127,6 +127,27 @@ func CreateScanStatusEvent(ev *events.CanonicalEvent, res *ScanResult) (*events.
 		SchemaVersion: events.CurrentSchemaVersion,
 	}
 
+	boundsCandidate := &events.DurableScanStatus{
+		StatusID:           statusID,
+		TenantID:           ev.TenantID,
+		DeviceID:           ev.DeviceID,
+		StreamGenerationID: ev.StreamGenerationID,
+		SourceEventID:      ev.EventID,
+		SourceSeqNo:        ev.SeqNo,
+		ScanStatus:         string(res.Status),
+		TotalRules:         res.TotalRules,
+		RulesEvaluated:     res.RulesEvaluated,
+		RulesSkipped:       res.RulesSkipped,
+		RulesTimedOut:      res.RulesTimedOut,
+		FindingsCount:      res.FindingsCount,
+		PartialReasons:     partialReasons,
+		Errors:             errors,
+		DurationMS:         res.ScanDuration.Milliseconds(),
+	}
+	if err := boundsCandidate.CheckBounds(); err != nil {
+		return nil, fmt.Errorf("scan status payload bounds failed: %w", err)
+	}
+
 	if err := statusEvent.Validate(); err != nil {
 		return nil, fmt.Errorf("scan status event schema validation failed: %w", err)
 	}

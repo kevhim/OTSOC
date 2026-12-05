@@ -306,4 +306,53 @@ func TestMigrations(t *testing.T) {
 	`); badErr == nil {
 		t.Fatalf("Expected chk_events_stream_identity to reject nil stream_generation_id")
 	}
+
+	// Verify Phase 4 Slice 4B scan-status tables, constraints, and idempotent re-execution (004_scan_status_transport.sql).
+	for _, tbl := range []string{"detection_scan_statuses", "scan_status_conflicts"} {
+		if err := conn.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT FROM information_schema.tables
+				WHERE table_schema = $1 AND table_name = $2
+			)
+		`, schema, tbl).Scan(&exists); err != nil || !exists {
+			t.Fatalf("Table %s not found after migration 004: %v", tbl, err)
+		}
+	}
+	for _, tc := range []struct {
+		table      string
+		constraint string
+	}{
+		{"detection_scan_statuses", "uq_detection_scan_statuses_tenant_source"},
+		{"detection_scan_statuses", "chk_detection_scan_status_identity"},
+		{"scan_status_conflicts", "uq_scan_status_conflicts_tuple"},
+	} {
+		if err := conn.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT FROM information_schema.table_constraints
+				WHERE table_schema = $1 AND table_name = $2 AND constraint_name = $3
+			)
+		`, schema, tc.table, tc.constraint).Scan(&constraintExists); err != nil || !constraintExists {
+			t.Fatalf("Constraint %s on %s not found after migration 004: %v", tc.constraint, tc.table, err)
+		}
+	}
+
+	mig004 := readMig("004_scan_status_transport.sql")
+	if _, err := conn.Exec(ctx, mig004); err != nil {
+		t.Fatalf("Idempotent re-execution of migration 004 failed: %v", err)
+	}
+
+	// Invalid scan_status or empty device_id must be rejected by PostgreSQL CHECK constraints.
+	if _, badStatusErr := conn.Exec(ctx, `
+		INSERT INTO detection_scan_statuses (
+			status_id, tenant_id, device_id, stream_generation_id, source_event_id, source_seq_no,
+			scan_status, total_rules, rules_evaluated, rules_skipped, rules_timed_out,
+			findings_count, partial_reasons, errors, duration_ms, payload_sha256
+		) VALUES (
+			'bbbbbbbb-bbbb-4bbb-8bbb-000000000001', 'legacy-tenant', '   ', $1::uuid,
+			'bbbbbbbb-bbbb-4bbb-8bbb-000000000002', 1,
+			'COMPLETE_NO_FINDINGS', 1, 1, 0, 0, 0, '[]'::jsonb, '[]'::jsonb, 1, repeat('a', 64)
+		)
+	`, testGen); badStatusErr == nil {
+		t.Fatalf("Expected chk_detection_scan_status_identity to reject blank device_id")
+	}
 }

@@ -10,11 +10,19 @@ import (
 	"time"
 
 	"redcyberfox/agent/internal/interfaces"
+	"redcyberfox/pkg/events"
 )
 
 var (
 	// ErrScanStatusNotFound indicates no terminal scan status has been recorded for the requested event.
-	ErrScanStatusNotFound = errors.New("scan status not found")
+	ErrScanStatusNotFound               = errors.New("scan status not found")
+	ErrScanStatusCompacted              = interfaces.ErrScanStatusCompacted
+	ErrScanStatusMissingOrInterrupted   = interfaces.ErrScanStatusMissingOrInterrupted
+	ErrScanStatusPendingScan            = interfaces.ErrScanStatusPendingScan
+	ErrScanStatusPrunedUnscanned        = interfaces.ErrScanStatusPrunedUnscanned
+	ErrScanStatusNonScannable           = interfaces.ErrScanStatusNonScannable
+	ErrScanStatusLegacyUnresolved       = interfaces.ErrScanStatusLegacyUnresolved
+	ErrScanStatusUnavailableOrCompacted = interfaces.ErrScanStatusUnavailableOrCompacted
 
 	schemaMu       sync.RWMutex
 	initializedDBs = make(map[*sql.DB]bool)
@@ -110,6 +118,27 @@ func StoreScanStatusSQL(ctx context.Context, sqlDB *sql.DB, res *ScanResult) err
 	}
 
 	statusID := DeterministicScanStatusID(res.TenantID, res.SourceEventID)
+
+	boundsCandidate := &events.DurableScanStatus{
+		StatusID:           statusID,
+		TenantID:           res.TenantID,
+		DeviceID:           res.DeviceID,
+		StreamGenerationID: res.StreamGenerationID,
+		SourceEventID:      res.SourceEventID,
+		SourceSeqNo:        res.SeqNo,
+		ScanStatus:         string(res.Status),
+		TotalRules:         res.TotalRules,
+		RulesEvaluated:     res.RulesEvaluated,
+		RulesSkipped:       res.RulesSkipped,
+		RulesTimedOut:      res.RulesTimedOut,
+		FindingsCount:      res.FindingsCount,
+		PartialReasons:     partialReasons,
+		Errors:             errs,
+		DurationMS:         res.ScanDuration.Milliseconds(),
+	}
+	if bErr := boundsCandidate.CheckBounds(); bErr != nil {
+		return bErr
+	}
 
 	query := `
 INSERT INTO detection_scan_status (
@@ -262,22 +291,32 @@ func GetDurableScanStatus(ctx context.Context, db interfaces.Storage, tenantID, 
 		rec, err := statusStore.GetScanStatusRecord(ctx, tenantID, sourceEventID)
 		if err != nil {
 			if errors.Is(err, interfaces.ErrScanStatusNotFound) {
+				if errors.Is(err, interfaces.ErrScanStatusMissingOrInterrupted) ||
+					errors.Is(err, interfaces.ErrScanStatusPendingScan) ||
+					errors.Is(err, interfaces.ErrScanStatusPrunedUnscanned) ||
+					errors.Is(err, interfaces.ErrScanStatusNonScannable) ||
+					errors.Is(err, interfaces.ErrScanStatusLegacyUnresolved) {
+					return nil, fmt.Errorf("%w: %w", ErrScanStatusNotFound, err)
+				}
 				return nil, ErrScanStatusNotFound
 			}
 			return nil, err
 		}
 		return &ScanResult{
-			Status:         ScanStatus(rec.Status),
-			SourceEventID:  rec.SourceEventID,
-			TenantID:       rec.TenantID,
-			TotalRules:     rec.TotalRules,
-			RulesEvaluated: rec.RulesEvaluated,
-			RulesSkipped:   rec.RulesSkipped,
-			RulesTimedOut:  rec.RulesTimedOut,
-			FindingsCount:  rec.FindingsCount,
-			PartialReasons: rec.PartialReasons,
-			ScanDuration:   time.Duration(rec.DurationMS) * time.Millisecond,
-			Errors:         rec.Errors,
+			Status:             ScanStatus(rec.Status),
+			SourceEventID:      rec.SourceEventID,
+			TenantID:           rec.TenantID,
+			DeviceID:           rec.DeviceID,
+			StreamGenerationID: rec.StreamGenerationID,
+			SeqNo:              rec.SeqNo,
+			TotalRules:         rec.TotalRules,
+			RulesEvaluated:     rec.RulesEvaluated,
+			RulesSkipped:       rec.RulesSkipped,
+			RulesTimedOut:      rec.RulesTimedOut,
+			FindingsCount:      rec.FindingsCount,
+			PartialReasons:     rec.PartialReasons,
+			ScanDuration:       time.Duration(rec.DurationMS) * time.Millisecond,
+			Errors:             rec.Errors,
 		}, nil
 	}
 
@@ -287,4 +326,62 @@ func GetDurableScanStatus(ctx context.Context, db interfaces.Storage, tenantID, 
 	}
 
 	return nil, fmt.Errorf("storage does not provide sql.DB or ScanStatusReader")
+}
+
+// LookupDurableScanStatus retrieves structured Slice 4 scan-status outcome semantics
+// when backed by a storage engine implementing interfaces.ScanStatusLookupProvider.
+func LookupDurableScanStatus(ctx context.Context, db interfaces.Storage, tenantID, sourceEventID string) (*interfaces.ScanStatusLookup, error) {
+	if lookupStore, ok := db.(interfaces.ScanStatusLookupProvider); ok {
+		return lookupStore.LookupScanStatus(ctx, tenantID, sourceEventID)
+	}
+	res, err := GetDurableScanStatus(ctx, db, tenantID, sourceEventID)
+	if err != nil {
+		if errors.Is(err, ErrScanStatusCompacted) {
+			return &interfaces.ScanStatusLookup{
+				Outcome:       interfaces.ScanStatusOutcomeCompacted,
+				SourceEventID: sourceEventID,
+				TenantID:      tenantID,
+			}, nil
+		}
+		if errors.Is(err, ErrScanStatusUnavailableOrCompacted) {
+			return &interfaces.ScanStatusLookup{
+				Outcome:       interfaces.ScanStatusOutcomeUnavailableOrCompacted,
+				SourceEventID: sourceEventID,
+				TenantID:      tenantID,
+			}, nil
+		}
+		if errors.Is(err, ErrScanStatusNotFound) {
+			return &interfaces.ScanStatusLookup{
+				Outcome:       interfaces.ScanStatusOutcomeNotFound,
+				SourceEventID: sourceEventID,
+				TenantID:      tenantID,
+			}, nil
+		}
+		return nil, err
+	}
+	return &interfaces.ScanStatusLookup{
+		Outcome:            interfaces.ScanStatusOutcomeFound,
+		SourceEventID:      res.SourceEventID,
+		TenantID:           res.TenantID,
+		DeviceID:           res.DeviceID,
+		StreamGenerationID: res.StreamGenerationID,
+		SeqNo:              res.SeqNo,
+		Record: &interfaces.ScanStatusRecord{
+			StatusID:           DeterministicScanStatusID(res.TenantID, res.SourceEventID),
+			Status:             string(res.Status),
+			SourceEventID:      res.SourceEventID,
+			TenantID:           res.TenantID,
+			DeviceID:           res.DeviceID,
+			StreamGenerationID: res.StreamGenerationID,
+			SeqNo:              res.SeqNo,
+			TotalRules:         res.TotalRules,
+			RulesEvaluated:     res.RulesEvaluated,
+			RulesSkipped:       res.RulesSkipped,
+			RulesTimedOut:      res.RulesTimedOut,
+			FindingsCount:      res.FindingsCount,
+			PartialReasons:     res.PartialReasons,
+			DurationMS:         res.ScanDuration.Milliseconds(),
+			Errors:             res.Errors,
+		},
+	}, nil
 }

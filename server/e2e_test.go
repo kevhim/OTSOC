@@ -198,4 +198,59 @@ func TestE2EFlow(t *testing.T) {
 		}
 		return false
 	})
+
+	// 6. Dedicated scan-status persistence, post-commit receipt, conflict handling, and device isolation.
+	genID := uuid.New().String()
+	stID := events.DeterministicScanStatusID("e2e-tenant", eventID)
+	statusObj := events.DurableScanStatus{
+		StatusID:           stID,
+		TenantID:           "e2e-tenant",
+		DeviceID:           "e2e-device-01",
+		StreamGenerationID: genID,
+		SourceEventID:      eventID,
+		SourceSeqNo:        1,
+		ScanStatus:         events.ScanStatusCompleteWithFindings,
+		TotalRules:         2,
+		RulesEvaluated:     2,
+		FindingsCount:      1,
+		PartialReasons:     []string{},
+		Errors:             []string{},
+		DurationMS:         5,
+	}
+	statusReqBytes, _ := json.Marshal(events.ScanStatusBatchRequest{
+		DeviceID: "e2e-device-01",
+		Statuses: []events.DurableScanStatus{statusObj},
+	})
+	statusResp, err := http.Post("http://localhost:8081/v1/scan-statuses?tenant_id=e2e-tenant", "application/json", bytes.NewReader(statusReqBytes))
+	if err != nil {
+		t.Fatalf("Failed to submit scan status: %v", err)
+	}
+	defer statusResp.Body.Close()
+	if statusResp.StatusCode != http.StatusOK {
+		t.Fatalf("Expected HTTP 200 OK after durable scan-status commit, got %d", statusResp.StatusCode)
+	}
+	var parsedStatusResp events.ScanStatusBatchResponse
+	if err := json.NewDecoder(statusResp.Body).Decode(&parsedStatusResp); err != nil {
+		t.Fatalf("Failed decoding scan-status response: %v", err)
+	}
+	if !parsedStatusResp.DBCommitted || len(parsedStatusResp.CommittedStatusIDs) != 1 || parsedStatusResp.CommittedStatusIDs[0] != stID {
+		t.Fatalf("Unexpected scan-status commit response: %+v", parsedStatusResp)
+	}
+
+	// Cross-device receipt query must NOT confirm e2e-device-01's status.
+	sha, _ := statusObj.PayloadSHA256()
+	wrongDevReceipt, _ := json.Marshal(events.ScanStatusReceiptRequest{
+		DeviceID: "e2e-other-device",
+		Statuses: []events.ScanStatusReceiptQuery{{StatusID: stID, PayloadSHA256: sha}},
+	})
+	recWrongResp, err := http.Post("http://localhost:8081/v1/scan-statuses/receipts?tenant_id=e2e-tenant", "application/json", bytes.NewReader(wrongDevReceipt))
+	if err != nil {
+		t.Fatalf("Failed querying cross-device receipt: %v", err)
+	}
+	defer recWrongResp.Body.Close()
+	var parsedWrongRec events.ScanStatusBatchResponse
+	_ = json.NewDecoder(recWrongResp.Body).Decode(&parsedWrongRec)
+	if len(parsedWrongRec.CommittedStatusIDs) != 0 {
+		t.Fatalf("Cross-device receipt leaked committed status: %+v", parsedWrongRec)
+	}
 }

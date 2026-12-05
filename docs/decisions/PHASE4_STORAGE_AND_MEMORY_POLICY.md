@@ -784,3 +784,29 @@ Audit of [`artifact_cache.go`](../../agent/internal/detection/artifact_cache.go)
 2. **Linux cross-compilation** (`GOOS=linux GOARCH=amd64 go test -c ./agent/internal/integration`): **PASS (Compilation evidence only)** inside `verify-phase4.ps1`.
 3. **Linux runtime**: **BLOCKED** on this Windows host (requires Linux runtime host / CI `ubuntu-latest`).
 4. **Physical low-spec hardware qualification** (`2 vCPU, 2 GB RAM, eMMC/DOM` per `low_spec_acceptance_criteria.md`): **BLOCKED** (requires physical or hardware-constrained target Linux device).
+
+---
+
+## 15. Owner-Approved Initial Slice 4B Policy & Deferred Slice 4C Decisions
+
+### 15.1 Owner-Approved Slice 4B Payload Bounds (`pkg/events/scan_status.go`)
+Implemented across `DurableScanStatus.Validate()` / `CheckBounds()`, `SQLiteStorage.StoreScanStatus`, `StoreScanStatusSQL`, `CreateScanStatusEvent`, `GetPendingScanStatuses`, `chunkScanStatusBatch`, `POST /v1/scan-statuses`, and `PersistScanStatusBatch` without silent truncation:
+- **Errors:** max `128` elements (`MaxScanStatusErrorsCount`), max `8 KiB` (`8,192 B`) UTF-8 per item (`MaxScanStatusErrorItemBytes`), max `64 KiB` (`65,536 B`) aggregate UTF-8 error text (`MaxScanStatusErrorsTotalBytes`).
+- **PartialReasons:** max `16` elements (`MaxScanStatusPartialReasonsCount`), max `256` UTF-8 bytes per item (`MaxScanStatusPartialReasonBytes`), max `4 KiB` (`4,096 B`) aggregate UTF-8 text (`MaxScanStatusPartialReasonsTotalBytes`).
+- **Maximum canonical serialized status:** `128 KiB` (`131,072 B`, `MaxScanStatusSerializedBytes`), keeping single statuses `<= 1/8` of the `1 MiB` (`maxIngestBodyBytes`) HTTP request frame.
+- **Batching & legacy oversized handling:** Forwarder packs per-device requests `<= 100` items and `<= 1 MiB`; pre-existing/legacy SQLite oversized rows and single-item HTTP `413` responses transition cleanly to `PERMANENT_OVERSIZED` without endless retries or head-of-line blocking, keeping stored evidence intact (`status_acked = 0`).
+
+### 15.2 Owner-Approved Slice 4B Transport Retry & Recovery Policy (`agent/internal/storage/scan_status_retention.go`)
+- **Maximum automatic transport attempts:** `20` (`maxScanStatusTransportAttempts`), preserving bounded exponential backoff (`5s * 2^attempt` capped at `3,600s` + `0..9s` jitter, totaling `~11.42h` when using exponential backoff alone across 19 waits before attempt `20` exhausts).
+- **Server `Retry-After` interaction:** Server-supplied `Retry-After > 0` overrides the `3,600s` exponential wait and clears jitter (`0s`), capped per attempt at **`86,400s` (`24h`)** (`maxRetryAfterSeconds` is a per-attempt ceiling, not a total cumulative window limit; 19 `Retry-After >= 86,400s` waits can span up to `19` days before attempt `20` exhausts).
+- **Attempt exhaustion:** Attempt `20` transitions to `transport_state = 'RETRY_EXHAUSTED'` (`next_transport_attempt_at = NULL`, stops automatic polling, survives restarts, preserves durable evidence with `status_acked = 0`).
+- **Permanent non-retryable states:** `CONFLICT` (`transport_conflict = 1`), `PERMANENT_OVERSIZED`, and `PERMANENT_REJECTED`, all guarded against stale concurrent-mutation overwrites by canonical `PayloadSHA256`.
+- **Operator visibility & recovery:** `InspectScanStatusTransportLifecycle` and auditable `RecoverScanStatusesForRetry` allow explicit remediation retry without touching `ACKED` rows or silently deleting data.
+
+### 15.3 Remaining Deferred Policies (Unapproved / Disabled Until Slice 4C & Phase 9)
+- Protected-status retention and compaction (`ProtectedStatusRetentionConfig` remains zero/disabled).
+- `MaxProtectedStatusBytes` & saturation behavior.
+- `MaxPendingPrefixWindow` & `MaxExceptionalSequenceRecords` (`SequenceLedgerBounds` remains zero/unconfigured).
+- `ACTIVE` evidence-reference (`finding_evidence_refs`) overflow policy.
+- Central PostgreSQL evidence archival and `scan_status_conflicts` TTL.
+- Cryptographic client/device authentication on `/v1/scan-statuses` & `/v1/scan-statuses/receipts` (trusted-network-only until Phase 9 PKI/`step-ca`/`mTLS`).

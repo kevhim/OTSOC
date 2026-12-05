@@ -11,6 +11,7 @@ import (
 
 	"redcyberfox/server/internal/api"
 	"redcyberfox/server/internal/config"
+	"redcyberfox/server/internal/db"
 	"redcyberfox/server/internal/queue"
 )
 
@@ -38,12 +39,25 @@ func main() {
 	}
 	defer dbpool.Close()
 
+	qKey, err := config.ParseQuarantineEncryptionKey(cfg.QuarantineEncryptionKey)
+	if err != nil {
+		log.Fatalf("Invalid Quarantine Encryption Configuration: %v", err)
+	}
+	repo, err := db.NewRepositoryWithQuarantineConfig(dbpool, qKey, cfg.RequireQuarantineEncrypt)
+	if err != nil {
+		log.Fatalf("Repository Init Error: %v", err)
+	}
+
 	// 3. Initialize Handlers
 	ingestHandler := api.NewIngestHandler(producer)
 	readHandler := api.NewReadHandler(dbpool)
+	scanStatusHandler := api.NewScanStatusHandler(repo)
+	scanStatusReceiptHandler := api.NewScanStatusReceiptHandler(repo)
 
 	mux := http.NewServeMux()
 	mux.Handle("/v1/ingest", ingestHandler)
+	mux.Handle("/v1/scan-statuses", scanStatusHandler)
+	mux.Handle("/v1/scan-statuses/receipts", scanStatusReceiptHandler)
 	mux.HandleFunc("/v1/events", readHandler.ServeEvents)
 	mux.HandleFunc("/v1/alerts", readHandler.ServeAlerts)
 
