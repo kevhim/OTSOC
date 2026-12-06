@@ -14,11 +14,25 @@ import (
 	"redcyberfox/pkg/events"
 )
 
+const (
+	// RetentionOptionNone keeps protected scan-status compaction disabled.
+	RetentionOptionNone = ""
+	// RetentionOptionA retains a recent clean window alongside protected rows.
+	RetentionOptionA = "OPTION_A"
+	// RetentionOptionB rolls up all clean rows while retaining protected rows.
+	RetentionOptionB = "OPTION_B"
+	// RetentionOptionC is the hybrid policy recommended in PHASE4_STORAGE_AND_MEMORY_POLICY.md §5.1 (unapproved §15.3).
+	RetentionOptionC = "OPTION_C"
+	// RetentionOptionD is the superseded draft in §13.3 (corrected in §14.2; supported for read-only dry-run preview only).
+	RetentionOptionD = "OPTION_D"
+)
+
 // ProtectedStatusRetentionConfig holds owner-controlled Slice 4 retention limits.
 // Zero values keep protected scan-status compaction disabled pending formal owner approval.
 type ProtectedStatusRetentionConfig struct {
 	RetentionOption               string `json:"retention_option"`
 	RecentProtectedStatusWindow   int    `json:"recent_protected_status_window"`
+	CleanStatusHotWindow          int    `json:"clean_status_hot_window,omitempty"`
 	MaxProtectedStatusBytes       int64  `json:"max_protected_status_bytes"`
 	MaxCompactedStatusRefs        int    `json:"max_compacted_status_refs"`
 	MaxPendingPrefixWindow        int    `json:"max_pending_prefix_window"`
@@ -26,31 +40,66 @@ type ProtectedStatusRetentionConfig struct {
 	MaxErrorSignatureRollups      int    `json:"max_error_signature_rollups"`
 }
 
+func (c ProtectedStatusRetentionConfig) normalized() ProtectedStatusRetentionConfig {
+	out := c
+	out.RetentionOption = strings.ToUpper(strings.TrimSpace(out.RetentionOption))
+	return out
+}
+
+// Validate checks owner-controlled retention bounds without activating or mutating live storage.
+func (c ProtectedStatusRetentionConfig) Validate() error {
+	n := c.normalized()
+	switch n.RetentionOption {
+	case RetentionOptionNone, RetentionOptionA, RetentionOptionB, RetentionOptionC, RetentionOptionD:
+	default:
+		return fmt.Errorf("unsupported retention_option %q (valid: OPTION_A, OPTION_B, OPTION_C, OPTION_D)", c.RetentionOption)
+	}
+	if n.RecentProtectedStatusWindow < 0 ||
+		n.CleanStatusHotWindow < 0 ||
+		n.MaxProtectedStatusBytes < 0 ||
+		n.MaxCompactedStatusRefs < 0 ||
+		n.MaxPendingPrefixWindow < 0 ||
+		n.MaxExceptionalSequenceRecords < 0 ||
+		n.MaxErrorSignatureRollups < 0 {
+		return fmt.Errorf("retention configuration bounds must not be negative")
+	}
+	return nil
+}
+
 // IsCompactionEnabled reports whether an owner-approved protected-status compaction policy
 // has been explicitly configured. Remains false by default to prevent silent eviction.
 func (c ProtectedStatusRetentionConfig) IsCompactionEnabled() bool {
-	return c.RetentionOption != "" &&
-		c.RecentProtectedStatusWindow > 0 &&
-		c.MaxProtectedStatusBytes > 0 &&
-		c.MaxCompactedStatusRefs > 0
+	n := c.normalized()
+	return n.Validate() == nil &&
+		n.RetentionOption != RetentionOptionNone &&
+		n.RecentProtectedStatusWindow > 0 &&
+		n.MaxProtectedStatusBytes > 0 &&
+		n.MaxCompactedStatusRefs > 0
 }
 
 // ProtectedStatusRetentionSummary provides read-only observability over scan-status ACK
-// readiness, stream identity coverage, and gated compaction state.
+// readiness, stream identity coverage, byte footprint, and gated compaction state.
 type ProtectedStatusRetentionSummary struct {
-	PolicyConfigured         bool                           `json:"policy_configured"`
-	Policy                   ProtectedStatusRetentionConfig `json:"policy"`
-	CompactionActive         bool                           `json:"compaction_active"`
-	TotalRows                int64                          `json:"total_rows"`
-	AckedRows                int64                          `json:"acked_rows"`
-	UnackedRows              int64                          `json:"unacked_rows"`
-	CompleteNoFindingsRows   int64                          `json:"complete_no_findings_rows"`
-	CompleteWithFindingsRows int64                          `json:"complete_with_findings_rows"`
-	PartialRows              int64                          `json:"partial_rows"`
-	FailedRows               int64                          `json:"failed_rows"`
-	UnattributedStreamRows   int64                          `json:"unattributed_stream_rows"`
-	CompactableAckedRows     int64                          `json:"compactable_acked_rows"`
-	PendingGatedDecisions    []string                       `json:"pending_gated_decisions"`
+	PolicyConfigured           bool                           `json:"policy_configured"`
+	Policy                     ProtectedStatusRetentionConfig `json:"policy"`
+	CompactionActive           bool                           `json:"compaction_active"`
+	TotalRows                  int64                          `json:"total_rows"`
+	TotalEstimatedBytes        int64                          `json:"total_estimated_bytes"`
+	AckedRows                  int64                          `json:"acked_rows"`
+	AckedEstimatedBytes        int64                          `json:"acked_estimated_bytes"`
+	UnackedRows                int64                          `json:"unacked_rows"`
+	UnackedEstimatedBytes      int64                          `json:"unacked_estimated_bytes"`
+	CompleteNoFindingsRows     int64                          `json:"complete_no_findings_rows"`
+	CompleteWithFindingsRows   int64                          `json:"complete_with_findings_rows"`
+	PartialRows                int64                          `json:"partial_rows"`
+	FailedRows                 int64                          `json:"failed_rows"`
+	ProtectedRows              int64                          `json:"protected_rows"`
+	ProtectedEstimatedBytes    int64                          `json:"protected_estimated_bytes"`
+	UnattributedStreamRows     int64                          `json:"unattributed_stream_rows"`
+	CompactableAckedRows       int64                          `json:"compactable_acked_rows"`
+	LiveCompactionEligibleRows int64                          `json:"live_compaction_eligible_rows"`
+	ProtectedCapacitySaturated bool                           `json:"protected_capacity_saturated"`
+	PendingGatedDecisions      []string                       `json:"pending_gated_decisions"`
 }
 
 // ScanStatusLookupError preserves specific Slice 4 outcome sentinels while remaining
@@ -356,63 +405,33 @@ func (s *SQLiteStorage) InspectProtectedStatusRetention(ctx context.Context) (*P
 		return nil, errors.New("DEGRADED_STORAGE: DB not initialized")
 	}
 
-	sum := &ProtectedStatusRetentionSummary{
-		PolicyConfigured: s.statusRetention.IsCompactionEnabled(),
-		Policy:           s.statusRetention,
-		CompactionActive: s.statusRetention.IsCompactionEnabled(),
-		PendingGatedDecisions: []string{
-			"retention_option_and_recent_window",
-			"MaxProtectedStatusBytes",
-			"MaxCompactedStatusRefs",
-			"MaxPendingPrefixWindow",
-			"MaxExceptionalSequenceRecords",
-			"MaxErrorSignatureRollups",
-			"protected_status_saturation_and_overflow_behavior",
-		},
-	}
-
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT scan_status, status_acked, COALESCE(device_id, ''), COALESCE(stream_generation_id, ''), COALESCE(source_seq_no, 0)
-		FROM detection_scan_status
-	`)
+	readiness, err := s.inspectScanStatusReadinessLocked(ctx, "", s.statusRetention)
 	if err != nil {
-		return nil, fmt.Errorf("inspect detection_scan_status rows: %w", err)
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var status, devID, genID string
-		var acked int
-		var seqNo int64
-		if err := rows.Scan(&status, &acked, &devID, &genID, &seqNo); err != nil {
-			return nil, err
-		}
-		sum.TotalRows++
-		if acked == 1 {
-			sum.AckedRows++
-			sum.CompactableAckedRows++
-		} else {
-			sum.UnackedRows++
-		}
-		if devID == "" || genID == "" || seqNo <= 0 {
-			sum.UnattributedStreamRows++
-		}
-		switch status {
-		case "COMPLETE_NO_FINDINGS":
-			sum.CompleteNoFindingsRows++
-		case "COMPLETE_WITH_FINDINGS":
-			sum.CompleteWithFindingsRows++
-		case "PARTIAL_SCAN_BUDGET_EXCEEDED", "PARTIAL_SCAN_RULE_TIMEOUT":
-			sum.PartialRows++
-		case "FAILED":
-			sum.FailedRows++
-		}
-	}
-	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 
-	return sum, nil
+	return &ProtectedStatusRetentionSummary{
+		PolicyConfigured:           s.statusRetention.IsCompactionEnabled(),
+		Policy:                     s.statusRetention,
+		CompactionActive:           s.statusRetention.IsCompactionEnabled(),
+		TotalRows:                  readiness.TotalRows,
+		TotalEstimatedBytes:        readiness.TotalEstimatedBytes,
+		AckedRows:                  readiness.AckedRows,
+		AckedEstimatedBytes:        readiness.AckedEstimatedBytes,
+		UnackedRows:                readiness.UnackedRows,
+		UnackedEstimatedBytes:      readiness.UnackedEstimatedBytes,
+		CompleteNoFindingsRows:     readiness.ByClass.CompleteNoFindings.Rows,
+		CompleteWithFindingsRows:   readiness.ByClass.CompleteWithFindings.Rows,
+		PartialRows:                readiness.ByClass.Partial.Rows,
+		FailedRows:                 readiness.ByClass.Failed.Rows,
+		ProtectedRows:              readiness.ByClass.ProtectedTotal.Rows,
+		ProtectedEstimatedBytes:    readiness.ByClass.ProtectedTotal.EstimatedBytes,
+		UnattributedStreamRows:     readiness.UnattributedStreamRows,
+		CompactableAckedRows:       readiness.AckedRows,
+		LiveCompactionEligibleRows: 0,
+		ProtectedCapacitySaturated: readiness.Pressure.Saturated,
+		PendingGatedDecisions:      pendingGatedRetentionDecisions(),
+	}, nil
 }
 
 // LookupScanStatus resolves the durable outcome for (tenantID, sourceEventID), explicitly

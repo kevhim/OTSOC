@@ -2,7 +2,7 @@
 
 - **Status**: **DECISION DOCUMENT (PARTIAL INFRASTRUCTURE REMEDIATED; POLICY VALUES AWAITING OWNER APPROVAL)**
 - **Branch**: `feature/phase-4-rules-governor-completion`
-- **Baseline HEAD**: `92ffae2e71920a748b79e2ec4ff16ee0afad170d`
+- **Baseline HEAD**: `58ed320793b69ae89099bf13df53d4d34edb6bda` (uncommitted Slice 4C Stage 1 readiness & dry-run preview foundation on branch; prior policy baseline `92ffae2e71920a748b79e2ec4ff16ee0afad170d`)
 - **Phase Gate**: Phase 4 remains **OPEN**; Phase 5 is **NOT STARTED**
 - **Unchanged Approved Constants**:
   - `StorageBudgetBytes` remains `0` in [`agent/cmd/endpoint/main.go`](../../agent/cmd/endpoint/main.go#L187).
@@ -810,3 +810,31 @@ Implemented across `DurableScanStatus.Validate()` / `CheckBounds()`, `SQLiteStor
 - `ACTIVE` evidence-reference (`finding_evidence_refs`) overflow policy.
 - Central PostgreSQL evidence archival and `scan_status_conflicts` TTL.
 - Cryptographic client/device authentication on `/v1/scan-statuses` & `/v1/scan-statuses/receipts` (trusted-network-only until Phase 9 PKI/`step-ca`/`mTLS`).
+
+---
+
+## 16. Slice 4C, Stage 1 — Non-Destructive Retention Readiness, Dry-Run Preview & Schema Reconciliation
+
+Implemented strictly non-destructive readiness reporting and dry-run preview infrastructure while keeping all unapproved compaction, deletion, rollup, eviction, archival, TTL, and partitioning policies disabled (**Phase 4 remains OPEN; Phase 5 is NOT STARTED**).
+
+### 16.1 Policy Governance Reconciliation (Recommended vs. Superseded vs. Approved)
+- **Approved Policies Only**: Owner approval currently covers **Slice 1** (`stream_generation_id`), **Slice 2** (sequence ledger schema and contention-safe state transitions with `MaxPendingPrefixWindow = 0` / `MaxExceptionalSequenceRecords = 0`), **Slice 3** (`<= 98`-row loss accounting), **Slice 4A** (scan-status stream identity + ACK separation), and **Slice 4B** (payload bounds in §15.1 + transport retry/recovery bounds in §15.2).
+- **§5.1 Option C (Recommended, Unapproved)**: Option C (hybrid bounded clean hot window + protected evidence preservation + transactional clean rollups) remains the **recommended** strategy in §5.1, not an active or owner-approved policy.
+- **§13.3 Option D (Superseded Draft)**: §13.3 explicitly classifies the original Option D draft as superseded.
+- **§14.2 Sequence & Watermark Mechanics (Corrected Mechanics, Not Owner Approval)**: §14.2 specifies corrected monotonic contiguous-prefix watermark advancement, per-sequence disposition preservation, bounded out-of-prefix tombstones, class-separated rollups, 4-outcome indeterminate lookups, and separate scan-status ACK semantics. It supplies engineering mechanics only and **does not** approve numerical thresholds or activate live compaction.
+- **§15.3 Deferred Policies (Unapproved & Disabled)**: Live protected-status compaction (`ProtectedStatusRetentionConfig` = zero), `MaxProtectedStatusBytes`, `MaxPendingPrefixWindow`, `MaxExceptionalSequenceRecords`, `MaxErrorSignatureRollups`, `ACTIVE` `finding_evidence_refs` overflow / `evidence_snapshot`, and central PostgreSQL archival / conflict TTL remain unapproved and disabled in production.
+
+### 16.2 Edge SQLite Schema Reconciliation (§14.2 vs. Existing Slice 2 / Slice 4A Tables)
+| Table | Current Implemented Schema (Slice 2 / 4A / 4B) | Proposed §14.2 Compaction Schema | Required Future Migration Path (Stage 2, Gated) |
+| :--- | :--- | :--- | :--- |
+| `detection_status_watermarks` | `(device_id, stream_generation_id, contiguous_prefix_seq, scanned_total, pruned_unscanned_total, non_scannable_total, updated_at)` — retires `detection_sequence_states` up to `contiguous_prefix_seq` immediately after terminal scan/prune/non-scan transitions ahead of compaction | Adds `contiguous_compacted_prefix_seq`, `clean_compacted_total`, `findings_status_compacted_total`, `partial_compacted_total`, `failed_compacted_total`, `prefix_window_saturated`, `compaction_tombstones_saturated`, `compaction_tombstones_evicted_total` | **Additive migration required** (`ALTER TABLE ... ADD COLUMN`) preserving Slice 2 `contiguous_prefix_seq`, `scanned_total`, `pruned_unscanned_total`, and `non_scannable_total` without conflating scan retirement with compaction retirement |
+| `detection_sequence_states` | `CHECK (disposition IN ('PENDING_SCAN','SCANNED','PRUNED_UNSCANNED','NON_SCANNABLE','LEGACY_UNRESOLVED'))` plus `scan_status`, `created_at`, `updated_at` | Omits `'LEGACY_UNRESOLVED'`, adds `'COMPACTED'`, adds `compacted_status`, `rollup_bucket_ref` | **Transactional `_v2` rebuild required** (SQLite cannot `ALTER` an inline `CHECK` constraint); must retain `'LEGACY_UNRESOLVED'`, existing `scan_status`, timestamps, and `detection_sequence_gaps` intact |
+| `detection_status_rollups`, `detection_status_finding_rollups`, `detection_status_error_rollups`, `detection_status_compacted_refs` | Not present (`CompactionSchemaPresent == false`) | Compaction target tables for rollups and bounded tombstones | Deferred until owner approval of retention policy & caps in Stage 2+ |
+
+### 16.3 Implemented Non-Destructive Readiness & Dry-Run Preview APIs (Live Policies Remain Disabled)
+- **Edge Storage (`agent/internal/storage/scan_status_retention.go`, `agent/internal/storage/retention_readiness.go`)**:
+  - `RetentionOption*` constants (`RetentionOptionNone`, `RetentionOptionA`, `RetentionOptionB`, `RetentionOptionC`, `RetentionOptionD`), `ProtectedStatusRetentionConfig.CleanStatusHotWindow`, `Validate()`, and byte/pressure fields added to `ProtectedStatusRetentionSummary` (`InspectProtectedStatusRetention`).
+  - `SQLiteStorage.InspectRetentionReadiness(ctx)` and `InspectRetentionReadinessForTenant(ctx, tenantID)` -> `RetentionReadinessReport` measuring scan-status counts/estimated bytes by status class and ACK state, missing-stream-identity rows, SQLite quota/WAL pressure, sequence-ledger watermarks/gaps/prefix-blockage/bounds evaluation, `finding_evidence_refs` `ACTIVE` vs. terminal pool usage and pruned-source findings, and `RetentionSchemaReconciliation`.
+  - `SQLiteStorage.PreviewRetentionCompaction(ctx, candidate)` and `PreviewRetentionCompactionForTenant(ctx, tenantID, candidate)` -> `RetentionDryRunPreview` simulating candidate configs in strictly read-only mode with `DryRunInvariantChecks` (`ZeroConfigDisablesCompaction`, `NoUnackedMarkedCompactable`, `NoMissingIdentityCompacted`, `NoWatermarkCrossedGapsOrPend`, `ActiveEvidenceRefsPreserved`, `ReadOnlyNoMutation`).
+- **Central PostgreSQL (`server/internal/db/retention_readiness.go`)**:
+  - `CentralRetentionPolicyConfig` (`Validate()`, `IsEnabled()`), `Repository.InspectRetentionReadiness(ctx, tenantID)` -> `CentralRetentionReadinessReport`, and `Repository.PreviewCentralRetention(ctx, tenantID, asOfUTC, candidate)` -> `CentralRetentionDryRunPreview` reporting read-only counts, timestamps, relation/archival column metadata (`pg_class`, `information_schema.columns`), and age-eligibility projections across `detection_scan_statuses`, `scan_status_conflicts`, `stream_generation_conflicts`, and `quarantined_conflict_events` without mutating or partitioning any central tables.
