@@ -158,7 +158,7 @@ jobs:
           grep -q '^--- PASS: TestRepository_StreamGeneration_IdempotencyConflictConcurrencyAndTenantIsolation' "$tmp_log"
           grep -q '^--- PASS: TestRepository_ScanStatus_IdempotencyConflictIsolationConcurrencyAndCrashHooks' "$tmp_log"
           : > "$tmp_log"
-          go test -count=1 -v -run='^(TestAsyncConflictQuarantine_PostgresAndValkeyEndToEnd|TestConsumer_PELRecovery_|TestConsumerShutdown|TestScanStatus_ValkeyQueue202VsPostgresCommitAndPELRecovery|TestScanStatus_PELRecovery_PreCommitPGFailure_SameWorkerWhileRunning|TestDualConsumersShutdown)$' ./server/internal/queue | tee "$tmp_log"
+          go test -count=1 -v -run='^(TestAsyncConflictQuarantine_PostgresAndValkeyEndToEnd|TestConsumer_PELRecovery_SameWorkerWhileRunning|TestConsumer_PELRecovery_RestartDifferentConsumerAfterQuarantineFailure|TestConsumer_PELRecovery_CrashAfterQuarantineBeforeXAck_NoDuplicates|TestConsumerShutdown|TestScanStatus_ValkeyQueue202VsPostgresCommitAndPELRecovery|TestScanStatus_PELRecovery_PreCommitPGFailure_SameWorkerWhileRunning|TestDualConsumersShutdown)$' ./server/internal/queue | tee "$tmp_log"
           if grep -qE -- '--- SKIP:|\[no tests to run\]' "$tmp_log"; then
             echo "Queue conflict quarantine / PEL recovery / scan-status test skipped or did not run" >&2
             exit 1
