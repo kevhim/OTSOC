@@ -32,8 +32,10 @@ func LoadConfig() Config {
 		RequireQuarantineEncrypt: reqEnc,
 	}
 
+	// Default to loopback so unauthenticated pre-Phase-9 endpoints are never bound
+	// across all host interfaces unless an operator explicitly configures API_ADDR.
 	if cfg.APIAddr == "" {
-		cfg.APIAddr = ":8081"
+		cfg.APIAddr = "127.0.0.1:8081"
 	}
 	if cfg.ValkeyAddr == "" {
 		cfg.ValkeyAddr = "localhost:6379"

@@ -24,8 +24,9 @@ Queries PostgreSQL (`detection_scan_statuses`) for exact committed `(tenant_id, 
 > `POST /v1/scan-statuses` and `POST /v1/scan-statuses/receipts` have **no cryptographic client or device authentication** in Phase 4 (`prompts/10_SECURITY_HARDENING.md` schedules `step-ca` / per-device `mTLS` certificates for Phase 9). Matching URL `?tenant_id=`, body `device_id`, and PostgreSQL `WHERE tenant_id = $1 AND device_id = $2` provides **storage/query scoping only — NOT authentication**. Any caller reachable on the network can supply arbitrary `tenant_id` / `device_id` values.
 >
 > **Required Pre-Phase-9 Deployment Controls:**
-> - Bind API (`:8081`), PostgreSQL (`:5433`), and Valkey (`:6379`) to loopback or an isolated management/OT-SOC VLAN, protected by host firewall / ACLs restricting `:8081` strictly to authorized endpoint hosts (or a TLS/`mTLS`-terminating reverse proxy/WireGuard tunnel).
-> - Never expose `:8081` directly to untrusted networks or share unauthenticated access across mutually untrusted tenants.
+> - **Default Listener:** `API_ADDR` defaults to `127.0.0.1:8081` (loopback only). Binding a LAN/management interface requires explicit operator configuration (e.g., `API_ADDR=<trusted-vlan-ip>:8081`).
+> - Bind PostgreSQL (`:5433`), Valkey (`:6379`), and any operator-exposed API listener strictly to loopback or an isolated management/OT-SOC VLAN, protected by host firewall / ACLs restricting access to authorized endpoint hosts (or a TLS/`mTLS`-terminating reverse proxy/WireGuard tunnel).
+> - Never expose `:8081` directly to untrusted networks or share unauthenticated access across mutually untrusted tenants. Loopback binding does **not** provide cryptographic authentication or `mTLS`.
 
 ### `GET /v1/events`
 Returns recent events.
@@ -42,6 +43,25 @@ Returns recent alerts.
 - `tenant_id` (required): The tenant ID to scope the read to (**DEVELOPMENT ONLY**, not for production authorization).
 
 **Response:** `200 OK` with JSON array of alerts.
+
+### `GET /v1/retention/readiness`
+Returns read-only Stage 1 PostgreSQL retention-readiness telemetry for one validated tenant (`db.CentralRetentionReadinessReport` via `Repository.InspectRetentionReadiness`). Strictly read-only: never configures, triggers, or executes retention, archival, conflict TTL, compaction, deletions, or schema migrations (no HTTP dry-run preview or POST configuration routes exist).
+
+**Query Parameters:**
+- `tenant_id` (required): Exact single tenant identifier (`1..128` characters matching `^[a-zA-Z0-9-]+$`), parsed strictly via `url.ParseQuery(r.URL.RawQuery)` within a `512`-byte raw query bound. Missing, empty, duplicated, malformed percent-escapes/semicolons, oversized query strings, or invalid tenant values are rejected with `400 Bad Request` and never fall back to a global/all-tenant query.
+
+**Timeouts, Methods & Responses:**
+- Allowed method: `GET` only (`405 Method Not Allowed` with `Allow: GET` for any other HTTP method).
+- Query deadline: Derives an `8s` bounded `context.WithTimeout` from `r.Context()` (strictly below the server's `15s` `WriteTimeout`), honoring earlier incoming deadlines and client cancellation without falling back to `context.Background()`.
+- Caching: Sets `Cache-Control: no-store` on all responses.
+- `200 OK`: Sets `Content-Type: application/json` and returns deterministic `CentralRetentionReadinessReport` JSON bounded to `1 MiB` and scoped strictly to the requested `tenant_id`.
+- `400 Bad Request`: Missing, malformed, duplicated, or invalid `tenant_id` / query syntax.
+- `503 Service Unavailable`: Repository unavailable/typed-nil, query timeout, inspection failure, response exceeding `1 MiB`, or tenant-scope mismatch; returns a generic error message without leaking raw SQL errors, database connection strings, or stack traces.
+
+> [!WARNING]
+> **Trusted-Network-Only Until Phase 9 PKI (`mTLS`):**
+> `API_ADDR` defaults to `127.0.0.1:8081` (loopback). An explicit trusted management/OT-SOC VLAN interface requires operator `API_ADDR` configuration.
+> `GET /v1/retention/readiness` has **no cryptographic authentication or authorization** prior to Phase 9 (`step-ca` / `mTLS`). Neither loopback binding nor the `tenant_id` query parameter provides cryptographic client/tenant authentication — `tenant_id` enforces PostgreSQL data scoping only. Deploy only on isolated loopback or ACL/proxy-protected management VLANs, and never expose to untrusted networks.
 
 ### Dashboard reverse proxy
 The dashboard uses same-origin `/v1/*` calls. Vite proxies them locally to `127.0.0.1:8081`. Production hosting must route `/v1/*` to the API on the dashboard's origin and enforce authentication/authorization before accepting external traffic.

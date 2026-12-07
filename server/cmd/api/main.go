@@ -53,19 +53,15 @@ func main() {
 	readHandler := api.NewReadHandler(dbpool)
 	scanStatusHandler := api.NewScanStatusHandler(repo)
 	scanStatusReceiptHandler := api.NewScanStatusReceiptHandler(repo)
+	retentionReadinessHandler := api.NewRetentionReadinessHandler(repo)
 
-	mux := http.NewServeMux()
-	mux.Handle("/v1/ingest", ingestHandler)
-	mux.Handle("/v1/scan-statuses", scanStatusHandler)
-	mux.Handle("/v1/scan-statuses/receipts", scanStatusReceiptHandler)
-	mux.HandleFunc("/v1/events", readHandler.ServeEvents)
-	mux.HandleFunc("/v1/alerts", readHandler.ServeAlerts)
-
-	// Add simple health check
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("OK"))
-	})
+	mux := newServerMux(
+		ingestHandler,
+		scanStatusHandler,
+		scanStatusReceiptHandler,
+		retentionReadinessHandler,
+		readHandler,
+	)
 
 	server := &http.Server{
 		Addr:              cfg.APIAddr,
@@ -99,4 +95,35 @@ func main() {
 
 	rdb.Close()
 	log.Println("Server exiting")
+}
+
+func newServerMux(
+	ingestHandler http.Handler,
+	scanStatusHandler http.Handler,
+	scanStatusReceiptHandler http.Handler,
+	retentionReadinessHandler http.Handler,
+	readHandler *api.ReadHandler,
+) *http.ServeMux {
+	mux := http.NewServeMux()
+	if ingestHandler != nil {
+		mux.Handle("/v1/ingest", ingestHandler)
+	}
+	if scanStatusHandler != nil {
+		mux.Handle("/v1/scan-statuses", scanStatusHandler)
+	}
+	if scanStatusReceiptHandler != nil {
+		mux.Handle("/v1/scan-statuses/receipts", scanStatusReceiptHandler)
+	}
+	if retentionReadinessHandler != nil {
+		mux.Handle("/v1/retention/readiness", retentionReadinessHandler)
+	}
+	if readHandler != nil {
+		mux.HandleFunc("/v1/events", readHandler.ServeEvents)
+		mux.HandleFunc("/v1/alerts", readHandler.ServeAlerts)
+	}
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("OK"))
+	})
+	return mux
 }

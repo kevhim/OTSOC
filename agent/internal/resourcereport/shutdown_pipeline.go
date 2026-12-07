@@ -6,30 +6,47 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"reflect"
 	"sync"
+	"time"
 
 	"redcyberfox/agent/internal/eventqueue"
 	"redcyberfox/agent/internal/forwarder"
 	"redcyberfox/agent/internal/ingestion"
 	"redcyberfox/agent/internal/interfaces"
+	"redcyberfox/agent/internal/storage"
 )
+
+// DefaultRetentionReadinessTimeout bounds SQLite readiness inspection during shutdown
+// consistently with PreStorageCloseFlush so shutdown cannot block indefinitely.
+const DefaultRetentionReadinessTimeout = 2 * time.Second
+
+// RetentionReadinessInspector abstracts read-only Stage 1 SQLite retention-readiness inspection.
+type RetentionReadinessInspector interface {
+	InspectRetentionReadiness(ctx context.Context) (*storage.RetentionReadinessReport, error)
+}
+
+var _ RetentionReadinessInspector = (*storage.SQLiteStorage)(nil)
 
 // ShutdownParams configures the unified production shutdown sequence.
 type ShutdownParams struct {
-	Context              context.Context
-	ShutdownCoord        *ShutdownCoordinator
-	Collectors           []interfaces.Stopper
-	EventQueue           *eventqueue.EventQueue
-	IngestWait           *sync.WaitGroup
-	Forwarder            interfaces.Stopper
-	MeasureJoin          func() error
-	PreStorageCloseFlush func(context.Context) error
-	Storage              interfaces.Storage
-	RawDB                *sql.DB
-	InitialPendingEvents *uint64
-	IngestionAccounting  func() ingestion.IngestionOutcomeAccounting
-	ForwarderAccounting  func() forwarder.ForwarderAccounting
-	Reporter             *Reporter
+	Context                     context.Context
+	ShutdownCoord               *ShutdownCoordinator
+	Collectors                  []interfaces.Stopper
+	EventQueue                  *eventqueue.EventQueue
+	IngestWait                  *sync.WaitGroup
+	Forwarder                   interfaces.Stopper
+	MeasureJoin                 func() error
+	PreStorageCloseFlush        func(context.Context) error
+	Storage                     interfaces.Storage
+	RawDB                       *sql.DB
+	RetentionReadinessInspector RetentionReadinessInspector
+	RetentionReadinessContext   context.Context
+	RetentionReadinessTimeout   time.Duration
+	InitialPendingEvents        *uint64
+	IngestionAccounting         func() ingestion.IngestionOutcomeAccounting
+	ForwarderAccounting         func() forwarder.ForwarderAccounting
+	Reporter                    *Reporter
 }
 
 // ExecuteShutdown runs the single authoritative production shutdown sequence.
@@ -41,10 +58,10 @@ type ShutdownParams struct {
 // 4. Stop forwarder: stops background forwarding loop. Captures any stop errors.
 // 5. Join measurement runner: ensures measurement goroutine has fully exited. Captures runner errors.
 // 6. Check drain timer: captures error if the global shutdown drain deadline expired.
-// 7. Inspect durable storage: queries SQLite row counts and captures accounting snapshots before closing DB.
-// 8. Close storage: closes SQLite database. Captures any close errors.
-// 9. Finalize report: incorporates all errors (including DB close) into the final outcome and writes report file.
-// 10. Aggregates all errors. Failures affect the final outcome and return non-nil error.
+// 7. Inspect durable storage & capture point-in-time accounting BEFORE closing storage
+// 8. Perform read-only retention-readiness inspection BEFORE closing storage
+// 9. Close storage: closes SQLite database. Captures any close errors.
+// 10. Finalize report: incorporates all errors (including DB close) into the final outcome and writes report file.
 func ExecuteShutdown(params ShutdownParams) error {
 	var shutdownErrors []error
 
@@ -106,12 +123,32 @@ func ExecuteShutdown(params ShutdownParams) error {
 	var finalAccounting *EventAccountingSummary
 	if params.Reporter != nil {
 		rawDB := params.RawDB
-		if rawDB == nil && params.Storage != nil {
+		if rawDB == nil && !isNilValue(params.Storage) {
 			if dbGetter, ok := params.Storage.(interface{ GetDB() *sql.DB }); ok {
 				rawDB = dbGetter.GetDB()
 			}
 		}
 		storageSnap := InspectDurableStorage(rawDB, params.InitialPendingEvents)
+
+		// 8. Read-only SQLite retention-readiness inspection BEFORE closing storage.
+		readinessInspector, inspectorUnavailable := resolveRetentionReadinessInspector(
+			params.RetentionReadinessInspector,
+			params.Storage,
+		)
+		if inspectorUnavailable {
+			params.Reporter.IncrementReportingError("SQLite retention readiness inspection unavailable")
+		} else if readinessInspector != nil {
+			summary, unavailable := inspectShutdownRetentionReadiness(
+				params.RetentionReadinessContext,
+				readinessInspector,
+				params.RetentionReadinessTimeout,
+			)
+			if unavailable {
+				params.Reporter.IncrementReportingError("SQLite retention readiness inspection unavailable")
+			} else {
+				storageSnap.RetentionReadiness = summary
+			}
+		}
 
 		var ingestAcc IngestionOutcomeSummary
 		if params.IngestionAccounting != nil {
@@ -169,15 +206,15 @@ func ExecuteShutdown(params ShutdownParams) error {
 		}
 	}
 
-	// 8. Close Storage (captures close error before report finalization)
-	if params.Storage != nil {
+	// 9. Close Storage (captures close error before report finalization)
+	if !isNilValue(params.Storage) {
 		if err := params.Storage.Close(); err != nil {
 			log.Printf("ERROR: [Shutdown] Failed to close storage: %v", err)
 			shutdownErrors = append(shutdownErrors, fmt.Errorf("storage close: %w", err))
 		}
 	}
 
-	// 9. Finalize measurement report WITH DB-close outcome and all errors included
+	// 10. Finalize measurement report WITH DB-close outcome and all errors included
 	if params.Reporter != nil {
 		params.Reporter.SetAccounting(finalAccounting)
 
@@ -199,4 +236,94 @@ func ExecuteShutdown(params ShutdownParams) error {
 		return errors.Join(shutdownErrors...)
 	}
 	return nil
+}
+
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func resolveRetentionReadinessInspector(
+	explicit RetentionReadinessInspector,
+	stor interfaces.Storage,
+) (RetentionReadinessInspector, bool) {
+	if explicit != nil {
+		if isNilValue(explicit) {
+			log.Printf("ERROR: [Shutdown] Retention readiness inspector contains typed nil")
+			return nil, true
+		}
+		return explicit, false
+	}
+	if stor == nil {
+		return nil, false
+	}
+	if isNilValue(stor) {
+		log.Printf("ERROR: [Shutdown] Storage contains typed nil; retention readiness unavailable")
+		return nil, true
+	}
+	insp, ok := stor.(RetentionReadinessInspector)
+	if !ok || isNilValue(insp) {
+		log.Printf("ERROR: [Shutdown] Storage does not provide RetentionReadinessInspector; retention readiness unavailable")
+		return nil, true
+	}
+	return insp, false
+}
+
+func inspectShutdownRetentionReadiness(
+	parentCtx context.Context,
+	inspector RetentionReadinessInspector,
+	timeout time.Duration,
+) (*RetentionReadinessSummary, bool) {
+	if isNilValue(inspector) {
+		return nil, false
+	}
+	if timeout <= 0 {
+		timeout = DefaultRetentionReadinessTimeout
+	}
+
+	var baseCtx context.Context
+	var cancel context.CancelFunc
+	if parentCtx != nil {
+		if parentCtx.Err() != nil {
+			log.Printf("ERROR: [Shutdown] Retention readiness context already canceled or expired: %v", parentCtx.Err())
+			return nil, true
+		}
+		if dl, hasDL := parentCtx.Deadline(); hasDL && time.Until(dl) <= 0 {
+			log.Printf("ERROR: [Shutdown] Retention readiness context deadline already expired")
+			return nil, true
+		}
+		baseCtx, cancel = context.WithTimeout(parentCtx, timeout)
+	} else {
+		baseCtx, cancel = context.WithTimeout(context.Background(), timeout)
+	}
+	defer cancel()
+
+	if baseCtx.Err() != nil {
+		log.Printf("ERROR: [Shutdown] Bounded retention readiness context unusable: %v", baseCtx.Err())
+		return nil, true
+	}
+	if dl, hasDL := baseCtx.Deadline(); !hasDL || time.Until(dl) <= 0 {
+		log.Printf("ERROR: [Shutdown] Bounded retention readiness deadline invalid or expired")
+		return nil, true
+	}
+
+	rep, err := inspector.InspectRetentionReadiness(baseCtx)
+	if err != nil {
+		log.Printf("ERROR: [Shutdown] Retention readiness inspection failed: %v", err)
+		return nil, true
+	}
+	summary := SummarizeRetentionReadiness(rep)
+	if summary == nil {
+		log.Printf("ERROR: [Shutdown] Retention readiness inspection returned nil report")
+		return nil, true
+	}
+	return summary, false
 }

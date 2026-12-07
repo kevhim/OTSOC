@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -241,6 +242,28 @@ func TestMeasurement_FinalizeAfterDrain_QueuedEventsReconciled(t *testing.T) {
 	if acc.Storage.DerivedFindingsEvents == nil || *acc.Storage.DerivedFindingsEvents != 0 {
 		t.Fatalf("expected 0 derived findings, got %v", acc.Storage.DerivedFindingsEvents)
 	}
+	if acc.Storage.RetentionReadiness == nil {
+		t.Fatalf("expected non-nil Storage.RetentionReadiness from live SQLiteStorage shutdown inspection")
+	}
+	rr := acc.Storage.RetentionReadiness
+	if rr.PolicyConfigured || rr.LiveCompactionActive || !rr.RequiresAdditiveOrRebuild || rr.CompactionSchemaPresent {
+		t.Fatalf("expected Stage 1 disabled/unmigrated readiness flags in shutdown report, got %+v", rr)
+	}
+	if rr.ScanStatusTotalRows != totalQueuedEvents {
+		t.Fatalf("expected %d scan statuses reported in shutdown readiness, got %d", totalQueuedEvents, rr.ScanStatusTotalRows)
+	}
+	if !rr.SequenceLedgerMigrated {
+		t.Fatalf("expected sequence ledger migrated=true in shutdown readiness, got %+v", rr)
+	}
+	var rawReport map[string]interface{}
+	if err := json.Unmarshal(data, &rawReport); err != nil {
+		t.Fatalf("failed to unmarshal raw report JSON: %v", err)
+	}
+	rrMap := rawReport["summary"].(map[string]interface{})["event_accounting"].(map[string]interface{})["storage"].(map[string]interface{})["retention_readiness"]
+	rrBytes, _ := json.Marshal(rrMap)
+	if strings.Contains(string(rrBytes), deviceID) || strings.Contains(string(rrBytes), "tenant-drain-test") {
+		t.Fatalf("retention_readiness JSON leaked raw device/tenant identifier: %s", string(rrBytes))
+	}
 }
 
 type failingStopper struct {
@@ -397,4 +420,151 @@ func TestMeasurement_ShutdownCapturesDBCloseFailure(t *testing.T) {
 		t.Fatalf("truthful report outcome mismatch:\nexpected: %s\ngot:      %s",
 			expectedSubstring, rep.Summary.ShutdownOutcome)
 	}
+}
+
+func TestMeasurement_ShutdownRetentionReadiness_RealSQLiteContextAndProtectedStatuses(t *testing.T) {
+	// 1. Real SQLiteStorage with seeded protected + partial scan statuses populates scalar fields accurately on shutdown.
+	t.Run("real_sqlite_protected_and_partial_summary", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		dbPath := filepath.Join(tmpDir, "real_rr.db")
+		idPath := filepath.Join(tmpDir, "identity.json")
+		reportPath := filepath.Join(tmpDir, "real_rr_report.json")
+
+		db := storage.NewSQLiteStorage(dbPath, idPath, 10*1024*1024)
+		if err := db.Init(context.Background()); err != nil {
+			t.Fatalf("failed to init SQLite storage: %v", err)
+		}
+
+		deviceID := db.GetDeviceID()
+		genID := db.GetStreamGenerationID()
+		ev1 := &events.CanonicalEvent{
+			EventID:            uuid.New().String(),
+			TenantID:           "tenant-real-rr",
+			SiteID:             "site-1",
+			DeviceID:           deviceID,
+			StreamGenerationID: genID,
+			SeqNo:              1,
+			Category:           "process/start",
+			Source:             "proc",
+			Severity:           "CRITICAL",
+			OccurredAt:         time.Now().UTC(),
+			SchemaVersion:      events.CurrentSchemaVersion,
+		}
+		if err := db.Store(context.Background(), ev1); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.StoreScanStatus(context.Background(), &interfaces.ScanStatusRecord{
+			Status:             events.ScanStatusCompleteWithFindings,
+			SourceEventID:      ev1.EventID,
+			TenantID:           ev1.TenantID,
+			DeviceID:           deviceID,
+			StreamGenerationID: genID,
+			SeqNo:              ev1.SeqNo,
+			TotalRules:         2,
+			RulesEvaluated:     2,
+			FindingsCount:      1,
+			PartialReasons:     []string{},
+			Errors:             []string{},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		_, dc := context.WithCancel(context.Background())
+		defer dc()
+		coord := resourcereport.NewShutdownCoordinator(cancel, dc, 2*time.Second)
+		coord.Trigger("MEASUREMENT_COMPLETE")
+		rep := resourcereport.NewReporter(resourcereport.Config{
+			ReportPath: reportPath,
+			Profile:    "test-real-sqlite-readiness",
+			Duration:   time.Second,
+			Interval:   100 * time.Millisecond,
+			DBPath:     dbPath,
+		}, nil)
+
+		if err := resourcereport.ExecuteShutdown(resourcereport.ShutdownParams{
+			Context:       ctx,
+			ShutdownCoord: coord,
+			Storage:       db,
+			RawDB:         db.GetDB(),
+			Reporter:      rep,
+		}); err != nil {
+			t.Fatalf("unexpected ExecuteShutdown error: %v", err)
+		}
+
+		data, err := os.ReadFile(reportPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed resourcereport.Report
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		rr := parsed.Summary.EventAccounting.Storage.RetentionReadiness
+		if rr == nil {
+			t.Fatal("expected non-nil RetentionReadiness from real SQLiteStorage")
+		}
+		if rr.ScanStatusTotalRows != 1 || rr.ProtectedStatusRows != 1 || rr.ScanStatusUnackedRows != 1 ||
+			rr.EligibleUnderPolicyRows != 0 || !rr.SequenceLedgerMigrated || parsed.Summary.ReportingErrors != 0 {
+			t.Fatalf("unexpected real SQLite readiness summary: rr=%+v errors=%d", rr, parsed.Summary.ReportingErrors)
+		}
+		if strings.Contains(string(data), "tenant-real-rr") || strings.Contains(string(data), deviceID) || strings.Contains(string(data), genID) {
+			t.Fatalf("report JSON leaked raw tenant/device/generation identifier")
+		}
+	})
+
+	// 2. Real SQLiteStorage with canceled ReadinessContext omits summary, increments ReportingErrors, closes DB, writes report.
+	t.Run("real_sqlite_canceled_readiness_context_fails_safely", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		dbPath := filepath.Join(tmpDir, "real_rr_cancel.db")
+		idPath := filepath.Join(tmpDir, "identity.json")
+		reportPath := filepath.Join(tmpDir, "real_rr_cancel_report.json")
+
+		db := storage.NewSQLiteStorage(dbPath, idPath, 10*1024*1024)
+		if err := db.Init(context.Background()); err != nil {
+			t.Fatalf("failed to init SQLite storage: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		_, dc := context.WithCancel(context.Background())
+		defer dc()
+		coord := resourcereport.NewShutdownCoordinator(cancel, dc, 2*time.Second)
+		coord.Trigger("SIGNAL_SIGTERM")
+		rep := resourcereport.NewReporter(resourcereport.Config{
+			ReportPath: reportPath,
+			Profile:    "test-real-sqlite-readiness-cancel",
+			Duration:   time.Second,
+			Interval:   100 * time.Millisecond,
+			DBPath:     dbPath,
+		}, nil)
+
+		canceledRR, rrCancel := context.WithCancel(context.Background())
+		rrCancel()
+
+		if err := resourcereport.ExecuteShutdown(resourcereport.ShutdownParams{
+			Context:                   ctx,
+			ShutdownCoord:             coord,
+			Storage:                   db,
+			RawDB:                     db.GetDB(),
+			RetentionReadinessContext: canceledRR,
+			Reporter:                  rep,
+		}); err != nil {
+			t.Fatalf("expected readiness context failure not to abort close/report: %v", err)
+		}
+
+		data, err := os.ReadFile(reportPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed resourcereport.Report
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		if parsed.Summary.ReportingErrors != 1 || parsed.Summary.ShutdownOutcome != "SIGNAL_SIGTERM" {
+			t.Fatalf("expected ReportingErrors=1 and preserved SIGNAL_SIGTERM, got %+v", parsed.Summary)
+		}
+		if parsed.Summary.EventAccounting.Storage.RetentionReadiness != nil {
+			t.Fatalf("expected nil omitted RetentionReadiness on canceled context, got %+v", parsed.Summary.EventAccounting.Storage.RetentionReadiness)
+		}
+	})
 }

@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +15,10 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"redcyberfox/agent/internal/interfaces"
+	"redcyberfox/agent/internal/storage"
+	"redcyberfox/pkg/events"
 )
 
 func TestConfig_InvalidOptions(t *testing.T) {
@@ -519,4 +525,662 @@ func TestInspectDurableStorage_SequenceLedgerBlockage(t *testing.T) {
 		snap.SequenceWatermarkBlocked == nil || !*snap.SequenceWatermarkBlocked {
 		t.Fatalf("unexpected sequence ledger inspection snapshot: %+v", snap)
 	}
+}
+
+type orderRecordingStopper struct {
+	label  string
+	mu     *sync.Mutex
+	events *[]string
+}
+
+func (s *orderRecordingStopper) Stop() error {
+	s.mu.Lock()
+	*s.events = append(*s.events, s.label)
+	s.mu.Unlock()
+	return nil
+}
+
+type orderRecordingStorage struct {
+	mu         *sync.Mutex
+	events     *[]string
+	closed     atomic.Bool
+	closeCalls atomic.Int32
+	inspectFn  func(ctx context.Context) (*storage.RetentionReadinessReport, error)
+}
+
+func (s *orderRecordingStorage) Init(context.Context) error                          { return nil }
+func (s *orderRecordingStorage) Store(context.Context, *events.CanonicalEvent) error { return nil }
+func (s *orderRecordingStorage) GetPendingEvents(context.Context, int) ([]*events.CanonicalEvent, error) {
+	return nil, nil
+}
+func (s *orderRecordingStorage) RemoveEvent(context.Context, string) error            { return nil }
+func (s *orderRecordingStorage) MarkFailed(context.Context, string, int, error) error { return nil }
+func (s *orderRecordingStorage) MoveToDLQ(context.Context, *events.CanonicalEvent, string, string) error {
+	return nil
+}
+func (s *orderRecordingStorage) GetDeviceID() string { return "mock-device-secret-id" }
+func (s *orderRecordingStorage) Close() error {
+	s.closed.Store(true)
+	s.closeCalls.Add(1)
+	s.mu.Lock()
+	*s.events = append(*s.events, "storage.close")
+	s.mu.Unlock()
+	return nil
+}
+func (s *orderRecordingStorage) InspectRetentionReadiness(ctx context.Context) (*storage.RetentionReadinessReport, error) {
+	if s.closed.Load() {
+		return nil, errors.New("storage already closed before InspectRetentionReadiness")
+	}
+	s.mu.Lock()
+	*s.events = append(*s.events, "inspect_retention_readiness")
+	s.mu.Unlock()
+	if s.inspectFn != nil {
+		return s.inspectFn(ctx)
+	}
+	return &storage.RetentionReadinessReport{}, nil
+}
+
+func TestSummarizeRetentionReadiness_ScalarOnlyAndNoIdentifiersOrArrays(t *testing.T) {
+	if SummarizeRetentionReadiness(nil) != nil {
+		t.Fatal("expected nil report to summarize to nil")
+	}
+
+	rt := reflect.TypeOf(RetentionReadinessSummary{})
+	for i := 0; i < rt.NumField(); i++ {
+		f := rt.Field(i)
+		switch f.Type.Kind() {
+		case reflect.Bool, reflect.Int, reflect.Int64, reflect.String:
+		default:
+			t.Fatalf("RetentionReadinessSummary field %s has forbidden non-scalar kind %s", f.Name, f.Type.Kind())
+		}
+	}
+
+	raw := &storage.RetentionReadinessReport{
+		TenantScope:           "secret-tenant-xyz",
+		DeviceID:              "secret-device-abc",
+		StreamGenerationID:    "11111111-2222-3333-4444-555555555555",
+		PolicyConfigured:      false,
+		LiveCompactionActive:  false,
+		PendingGatedDecisions: []string{"gate-a", "gate-b"},
+		SchemaReconciliation: storage.RetentionSchemaReconciliation{
+			CompactionSchemaPresent:   false,
+			RequiresAdditiveOrRebuild: true,
+			ReconciliationNotes:       []string{"internal note"},
+		},
+		ScanStatuses: storage.ScanStatusReadinessReport{
+			TotalRows:                15,
+			TotalEstimatedBytes:      4096,
+			AckedRows:                10,
+			UnackedRows:              5,
+			UnattributedStreamRows:   1,
+			EligibleUnderPolicyRows:  0,
+			EligibleUnderPolicyBytes: 0,
+			ByClass: storage.ScanStatusClassBreakdown{
+				ProtectedTotal: storage.StatusClassReadiness{Rows: 4, EstimatedBytes: 1200},
+			},
+			Pressure: storage.ProtectedCapacityPressure{
+				StoragePressureState:   "OK",
+				ProtectedCapConfigured: false,
+				Saturated:              false,
+			},
+			TenantBreakdown: []storage.TenantScanStatusReadiness{{TenantID: "secret-tenant-xyz", TotalRows: 15}},
+		},
+		SequenceLedger: storage.SequenceLedgerReadinessReport{
+			SequenceLedgerMigrated: true,
+			RowsAboveWatermark:     3,
+			PendingScanRows:        2,
+			LegacyUnresolvedRows:   1,
+			TerminalRows:           0,
+			UnresolvedGapCount:     1,
+			UnresolvedGapSequences: 8,
+			Blocked:                true,
+			BlockReason:            "LEGACY_GAP_RAW_DETAIL",
+			BlockedStreamsCount:    1,
+			GapSpans: []storage.SequenceGapSpan{
+				{DeviceID: "secret-device-abc", StreamGenerationID: "gen", SeqStart: 1, SeqEnd: 8, GapReason: "raw-gap"},
+			},
+		},
+		FindingEvidence: storage.FindingEvidenceReadinessReport{
+			ActiveRefs:                    7,
+			ActiveEstimatedBytes:          1400,
+			TerminalRefs:                  2,
+			TerminalEstimatedBytes:        400,
+			TerminalRefCap:                256,
+			EvidenceRefsSaturated:         false,
+			TerminalPoolAtOrAboveCap:      false,
+			FindingsWithPrunedSourceCount: 1,
+			PrunedSourceFindings: []storage.PrunedSourceFindingRef{
+				{FindingEventID: "secret-finding-id", SourceEventID: "secret-source-ev-id", TenantID: "secret-tenant-xyz"},
+			},
+		},
+	}
+
+	sum := SummarizeRetentionReadiness(raw)
+	if sum == nil {
+		t.Fatal("expected non-nil summary")
+	}
+	if sum.PendingGatedDecisionsCount != 2 || sum.ScanStatusTotalRows != 15 || sum.ProtectedStatusRows != 4 ||
+		sum.SequenceUnresolvedGapSeqs != 8 || !sum.SequenceWatermarkBlocked || sum.EvidenceActiveRefs != 7 {
+		t.Fatalf("unexpected summarized fields: %+v", sum)
+	}
+
+	b, err := json.Marshal(sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(b)
+	for _, forbidden := range []string{
+		"secret-tenant-xyz", "secret-device-abc", "11111111-2222-3333-4444-555555555555",
+		"secret-finding-id", "secret-source-ev-id", "LEGACY_GAP_RAW_DETAIL", "internal note", "[",
+	} {
+		if strings.Contains(js, forbidden) {
+			t.Fatalf("serialized RetentionReadinessSummary leaked raw/unbounded data %q: %s", forbidden, js)
+		}
+	}
+
+	// Legitimate zero-valued report serializes distinctly as non-nil object.
+	zeroSum := SummarizeRetentionReadiness(&storage.RetentionReadinessReport{})
+	if zeroSum == nil || zeroSum.ScanStatusTotalRows != 0 {
+		t.Fatalf("expected non-nil zero summary, got %+v", zeroSum)
+	}
+}
+
+func TestExecuteShutdown_RetentionReadinessLifecycleZeroSuccessAndByteLimit(t *testing.T) {
+	tmpDir := t.TempDir()
+	reportPath := filepath.Join(tmpDir, "lifecycle_readiness_report.json")
+
+	var mu sync.Mutex
+	var eventsOrder []string
+	mockDB := &orderRecordingStorage{
+		mu:     &mu,
+		events: &eventsOrder,
+		inspectFn: func(ctx context.Context) (*storage.RetentionReadinessReport, error) {
+			if _, ok := ctx.Deadline(); !ok {
+				t.Error("expected bounded deadline on shutdown readiness inspection context")
+			}
+			return &storage.RetentionReadinessReport{
+				SchemaReconciliation: storage.RetentionSchemaReconciliation{RequiresAdditiveOrRebuild: true},
+			}, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	_, drainCancel := context.WithCancel(context.Background())
+	defer drainCancel()
+	coord := NewShutdownCoordinator(cancel, drainCancel, 2*time.Second)
+	coord.Trigger("MEASUREMENT_COMPLETE")
+
+	repCfg := Config{ReportPath: reportPath, Duration: time.Second, Interval: time.Second}
+	reporter := NewReporter(repCfg, nil)
+
+	err := ExecuteShutdown(ShutdownParams{
+		Context:       ctx,
+		ShutdownCoord: coord,
+		Collectors:    []interfaces.Stopper{&orderRecordingStopper{label: "collector.stop", mu: &mu, events: &eventsOrder}},
+		Forwarder:     &orderRecordingStopper{label: "forwarder.stop", mu: &mu, events: &eventsOrder},
+		MeasureJoin: func() error {
+			mu.Lock()
+			eventsOrder = append(eventsOrder, "measure.join")
+			mu.Unlock()
+			return nil
+		},
+		PreStorageCloseFlush: func(context.Context) error {
+			mu.Lock()
+			eventsOrder = append(eventsOrder, "pre_storage_flush")
+			mu.Unlock()
+			return nil
+		},
+		Storage:  mockDB,
+		Reporter: reporter,
+	})
+	if err != nil {
+		t.Fatalf("expected clean shutdown, got %v", err)
+	}
+
+	wantOrder := []string{"collector.stop", "forwarder.stop", "measure.join", "pre_storage_flush", "inspect_retention_readiness", "storage.close"}
+	if !reflect.DeepEqual(eventsOrder, wantOrder) {
+		t.Fatalf("shutdown lifecycle ordering mismatch:\ngot:  %v\nwant: %v", eventsOrder, wantOrder)
+	}
+	if mockDB.closeCalls.Load() != 1 {
+		t.Fatalf("expected single Storage.Close call, got %d", mockDB.closeCalls.Load())
+	}
+
+	rawBytes, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("read written report: %v", err)
+	}
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(rawBytes, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	summary := parsed["summary"].(map[string]interface{})
+	if summary["reporting_errors"].(float64) != 0 {
+		t.Fatalf("expected 0 reporting_errors, got %v", summary["reporting_errors"])
+	}
+	storageObj := summary["event_accounting"].(map[string]interface{})["storage"].(map[string]interface{})
+	readinessObj, ok := storageObj["retention_readiness"].(map[string]interface{})
+	if !ok || readinessObj == nil {
+		t.Fatalf("expected retention_readiness object for legitimate zero metrics, got %#v", storageObj["retention_readiness"])
+	}
+	if readinessObj["scan_status_total_rows"].(float64) != 0 || readinessObj["requires_additive_or_rebuild"] != true {
+		t.Fatalf("unexpected zero readiness payload: %+v", readinessObj)
+	}
+	if _, hasPruned := storageObj["pruned_events_total"]; !hasPruned || storageObj["pruned_events_total"] != nil {
+		t.Fatalf("expected preserved pruned_events_total: null, got %#v", storageObj["pruned_events_total"])
+	}
+
+	// Verify DefaultMaxOutputBytes remains unchanged and tight OutputByteLimit still rejects without bypassing limit,
+	// and exclusive-create (O_EXCL) refuses overwriting the existing report file.
+	if repParsed := parsed["manifest"].(map[string]interface{})["output_byte_limit"].(float64); repParsed != float64(DefaultMaxOutputBytes) {
+		t.Fatalf("expected unchanged DefaultMaxOutputBytes (%d), got %v", DefaultMaxOutputBytes, repParsed)
+	}
+	if _, overwriteErr := NewReporter(Config{ReportPath: reportPath, Duration: time.Second, Interval: time.Second}, nil).Finalize("MEASUREMENT_COMPLETE"); overwriteErr == nil || !strings.Contains(overwriteErr.Error(), "exclusively") {
+		t.Fatalf("expected O_EXCL exclusive-create refusal on existing report path, got %v", overwriteErr)
+	}
+	tightPath := filepath.Join(tmpDir, "tight_limit_report.json")
+	tightReporter := NewReporter(Config{ReportPath: tightPath, Duration: time.Second, Interval: time.Second, MaxOutputBytes: 400}, nil)
+	mockDB2 := &orderRecordingStorage{mu: &sync.Mutex{}, events: &[]string{}}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	_, dc2 := context.WithCancel(context.Background())
+	defer dc2()
+	coord2 := NewShutdownCoordinator(cancel2, dc2, time.Second)
+	coord2.Trigger("MEASUREMENT_COMPLETE")
+	if tightErr := ExecuteShutdown(ShutdownParams{
+		Context:       ctx2,
+		ShutdownCoord: coord2,
+		Storage:       mockDB2,
+		Reporter:      tightReporter,
+	}); tightErr == nil || !strings.Contains(tightErr.Error(), "exceeds output limit") {
+		t.Fatalf("expected output byte limit enforcement error without widening ceiling, got %v", tightErr)
+	}
+	if _, statErr := os.Stat(tightPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no report written when exceeding tight output byte cap, statErr=%v", statErr)
+	}
+}
+
+func TestExecuteShutdown_RetentionReadinessFailureTimeoutAndExpiredContext(t *testing.T) {
+	cases := []struct {
+		name        string
+		timeout     time.Duration
+		expiredCtx  bool
+		inspectFn   func(ctx context.Context) (*storage.RetentionReadinessReport, error)
+		forbidden   string
+		maxDuration time.Duration
+	}{
+		{
+			name: "sql_error_omits_summary_and_closes_storage",
+			inspectFn: func(ctx context.Context) (*storage.RetentionReadinessReport, error) {
+				return nil, errors.New("SQLITE_BUSY: SELECT * FROM detection_scan_status failed on C:\\secret\\agent.db")
+			},
+			forbidden:   "SQLITE_BUSY",
+			maxDuration: 2 * time.Second,
+		},
+		{
+			name:    "timeout_does_not_hang_shutdown",
+			timeout: 40 * time.Millisecond,
+			inspectFn: func(ctx context.Context) (*storage.RetentionReadinessReport, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			forbidden:   "deadline",
+			maxDuration: 500 * time.Millisecond,
+		},
+		{
+			name:       "expired_context_does_not_fabricate_zeros",
+			expiredCtx: true,
+			inspectFn: func(ctx context.Context) (*storage.RetentionReadinessReport, error) {
+				t.Error("expected expired RetentionReadinessContext to abort before invoking inspector")
+				return &storage.RetentionReadinessReport{}, nil
+			},
+			maxDuration: 2 * time.Second,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			reportPath := filepath.Join(tmpDir, "failure_report.json")
+			var mu sync.Mutex
+			var eventsOrder []string
+			mockDB := &orderRecordingStorage{mu: &mu, events: &eventsOrder, inspectFn: tc.inspectFn}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			_, drainCancel := context.WithCancel(context.Background())
+			defer drainCancel()
+			coord := NewShutdownCoordinator(cancel, drainCancel, 2*time.Second)
+			coord.Trigger("SIGNAL_INTERRUPT")
+
+			var readinessCtx context.Context
+			if tc.expiredCtx {
+				var cCancel context.CancelFunc
+				readinessCtx, cCancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				defer cCancel()
+			}
+
+			reporter := NewReporter(Config{ReportPath: reportPath, Duration: time.Second, Interval: time.Second}, nil)
+			start := time.Now()
+			err := ExecuteShutdown(ShutdownParams{
+				Context:                   ctx,
+				ShutdownCoord:             coord,
+				Storage:                   mockDB,
+				RetentionReadinessContext: readinessCtx,
+				RetentionReadinessTimeout: tc.timeout,
+				Reporter:                  reporter,
+			})
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("inspection failure must not abort shutdown/close/report write, got %v", err)
+			}
+			if elapsed > tc.maxDuration {
+				t.Fatalf("shutdown exceeded max duration %v (took %v)", tc.maxDuration, elapsed)
+			}
+			if mockDB.closeCalls.Load() != 1 || !mockDB.closed.Load() {
+				t.Fatalf("expected Storage.Close() to execute normally on inspection failure")
+			}
+
+			data, rErr := os.ReadFile(reportPath)
+			if rErr != nil {
+				t.Fatalf("expected finalized report file despite inspection error: %v", rErr)
+			}
+			if tc.forbidden != "" && strings.Contains(string(data), tc.forbidden) {
+				t.Fatalf("report leaked raw internal error text %q", tc.forbidden)
+			}
+
+			var rep Report
+			if err := json.Unmarshal(data, &rep); err != nil {
+				t.Fatal(err)
+			}
+			if rep.Summary.ReportingErrors != 1 {
+				t.Fatalf("expected ReportingErrors=1 on unavailable readiness, got %d", rep.Summary.ReportingErrors)
+			}
+			if rep.Summary.EventAccounting == nil || rep.Summary.EventAccounting.Storage.RetentionReadiness != nil {
+				t.Fatalf("expected RetentionReadiness to be nil (never fabricated zeros), got %+v", rep.Summary.EventAccounting)
+			}
+			var rawMap map[string]interface{}
+			_ = json.Unmarshal(data, &rawMap)
+			stMap := rawMap["summary"].(map[string]interface{})["event_accounting"].(map[string]interface{})["storage"].(map[string]interface{})
+			if _, exists := stMap["retention_readiness"]; exists {
+				t.Fatalf("unavailable retention_readiness must be omitted from JSON, got %#v", stMap["retention_readiness"])
+			}
+		})
+	}
+}
+
+type nonInspectorStorage struct {
+	closed     atomic.Bool
+	closeCalls atomic.Int32
+}
+
+func (s *nonInspectorStorage) Init(context.Context) error                          { return nil }
+func (s *nonInspectorStorage) Store(context.Context, *events.CanonicalEvent) error { return nil }
+func (s *nonInspectorStorage) GetPendingEvents(context.Context, int) ([]*events.CanonicalEvent, error) {
+	return nil, nil
+}
+func (s *nonInspectorStorage) RemoveEvent(context.Context, string) error            { return nil }
+func (s *nonInspectorStorage) MarkFailed(context.Context, string, int, error) error { return nil }
+func (s *nonInspectorStorage) MoveToDLQ(context.Context, *events.CanonicalEvent, string, string) error {
+	return nil
+}
+func (s *nonInspectorStorage) GetDeviceID() string { return "non-inspector-dev" }
+func (s *nonInspectorStorage) Close() error {
+	s.closed.Store(true)
+	s.closeCalls.Add(1)
+	return nil
+}
+
+type funcReadinessInspector struct {
+	fn func(ctx context.Context) (*storage.RetentionReadinessReport, error)
+}
+
+func (f *funcReadinessInspector) InspectRetentionReadiness(ctx context.Context) (*storage.RetentionReadinessReport, error) {
+	return f.fn(ctx)
+}
+
+func TestSummarizeRetentionReadiness_StoragePressureSanitization(t *testing.T) {
+	allowed := []string{"", "OK", "PRUNING", "EMERGENCY", "NORMAL"}
+	for _, state := range allowed {
+		if got := sanitizeStoragePressureState(state); got != state {
+			t.Fatalf("expected allowed pressure state %q to be preserved, got %q", state, got)
+		}
+	}
+
+	unsafe := []string{"DEGRADED", "SELECT * FROM sqlite_master", "bad\nstate", strings.Repeat("X", 256)}
+	for _, state := range unsafe {
+		if got := sanitizeStoragePressureState(state); got != "UNKNOWN" {
+			t.Fatalf("expected unsafe pressure state %q to map to UNKNOWN, got %q", state, got)
+		}
+	}
+
+	sum := SummarizeRetentionReadiness(&storage.RetentionReadinessReport{
+		ScanStatuses: storage.ScanStatusReadinessReport{
+			Pressure: storage.ProtectedCapacityPressure{
+				StoragePressureState: "ARBITRARY_SECRET_STATE",
+			},
+		},
+	})
+	if sum == nil || sum.StoragePressureState != "UNKNOWN" {
+		t.Fatalf("expected sanitized pressure state UNKNOWN, got %+v", sum)
+	}
+}
+
+func TestExecuteShutdown_RetentionReadinessNilReportPrecedenceNonInspectorAndTypedNil(t *testing.T) {
+	// 1. Inspector returning (nil, nil) omits readiness, increments ReportingErrors once, closes storage, writes report.
+	t.Run("nil_report_nil_error", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		reportPath := filepath.Join(tmpDir, "nil_report.json")
+		mockDB := &orderRecordingStorage{
+			mu:     &sync.Mutex{},
+			events: &[]string{},
+			inspectFn: func(ctx context.Context) (*storage.RetentionReadinessReport, error) {
+				return nil, nil
+			},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		_, dc := context.WithCancel(context.Background())
+		defer dc()
+		coord := NewShutdownCoordinator(cancel, dc, time.Second)
+		coord.Trigger("MEASUREMENT_COMPLETE")
+		rep := NewReporter(Config{ReportPath: reportPath, Duration: time.Second, Interval: time.Second}, nil)
+
+		if err := ExecuteShutdown(ShutdownParams{
+			Context:       ctx,
+			ShutdownCoord: coord,
+			Storage:       mockDB,
+			Reporter:      rep,
+		}); err != nil {
+			t.Fatalf("expected clean shutdown despite (nil, nil) readiness report, got %v", err)
+		}
+		if !mockDB.closed.Load() {
+			t.Fatal("expected Storage.Close() to execute")
+		}
+		data, rErr := os.ReadFile(reportPath)
+		if rErr != nil {
+			t.Fatalf("expected report file written: %v", rErr)
+		}
+		var parsed Report
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		if parsed.Summary.ReportingErrors != 1 || parsed.Summary.ShutdownOutcome != "MEASUREMENT_COMPLETE" {
+			t.Fatalf("expected ReportingErrors=1 and preserved ShutdownOutcome, got %+v", parsed.Summary)
+		}
+		if parsed.Summary.EventAccounting.Storage.RetentionReadiness != nil {
+			t.Fatalf("expected omitted nil RetentionReadiness, got %+v", parsed.Summary.EventAccounting.Storage.RetentionReadiness)
+		}
+	})
+
+	// 2. Explicit RetentionReadinessInspector takes precedence over Storage implementing RetentionReadinessInspector.
+	t.Run("explicit_inspector_precedence", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		reportPath := filepath.Join(tmpDir, "precedence_report.json")
+		var storageInspectCalls, explicitCalls atomic.Int32
+		mockDB := &orderRecordingStorage{
+			mu:     &sync.Mutex{},
+			events: &[]string{},
+			inspectFn: func(ctx context.Context) (*storage.RetentionReadinessReport, error) {
+				storageInspectCalls.Add(1)
+				return &storage.RetentionReadinessReport{}, nil
+			},
+		}
+		explicit := &funcReadinessInspector{
+			fn: func(ctx context.Context) (*storage.RetentionReadinessReport, error) {
+				explicitCalls.Add(1)
+				return &storage.RetentionReadinessReport{
+					ScanStatuses: storage.ScanStatusReadinessReport{TotalRows: 99},
+				}, nil
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		_, dc := context.WithCancel(context.Background())
+		defer dc()
+		coord := NewShutdownCoordinator(cancel, dc, time.Second)
+		coord.Trigger("MEASUREMENT_COMPLETE")
+		rep := NewReporter(Config{ReportPath: reportPath, Duration: time.Second, Interval: time.Second}, nil)
+
+		if err := ExecuteShutdown(ShutdownParams{
+			Context:                     ctx,
+			ShutdownCoord:               coord,
+			Storage:                     mockDB,
+			RetentionReadinessInspector: explicit,
+			Reporter:                    rep,
+		}); err != nil {
+			t.Fatalf("expected clean shutdown, got %v", err)
+		}
+		if explicitCalls.Load() != 1 || storageInspectCalls.Load() != 0 {
+			t.Fatalf("expected explicit inspector precedence (explicit=%d, storage=%d)",
+				explicitCalls.Load(), storageInspectCalls.Load())
+		}
+		data, err := os.ReadFile(reportPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed Report
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		if parsed.Summary.ReportingErrors != 0 || parsed.Summary.EventAccounting.Storage.RetentionReadiness == nil ||
+			parsed.Summary.EventAccounting.Storage.RetentionReadiness.ScanStatusTotalRows != 99 {
+			t.Fatalf("expected explicit readiness summary rows=99, got %+v", parsed.Summary)
+		}
+	})
+
+	// 3. Non-inspector non-nil Storage marks readiness unavailable and increments ReportingErrors once.
+	t.Run("non_inspector_storage", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		reportPath := filepath.Join(tmpDir, "non_inspector_report.json")
+		nonInsp := &nonInspectorStorage{}
+		ctx, cancel := context.WithCancel(context.Background())
+		_, dc := context.WithCancel(context.Background())
+		defer dc()
+		coord := NewShutdownCoordinator(cancel, dc, time.Second)
+		coord.Trigger("MEASUREMENT_COMPLETE")
+		rep := NewReporter(Config{ReportPath: reportPath, Duration: time.Second, Interval: time.Second}, nil)
+
+		if err := ExecuteShutdown(ShutdownParams{
+			Context:       ctx,
+			ShutdownCoord: coord,
+			Storage:       nonInsp,
+			Reporter:      rep,
+		}); err != nil {
+			t.Fatalf("expected clean shutdown with non-inspector storage, got %v", err)
+		}
+		if nonInsp.closeCalls.Load() != 1 || !nonInsp.closed.Load() {
+			t.Fatal("expected non-inspector Storage.Close() to execute")
+		}
+		data, err := os.ReadFile(reportPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed Report
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		if parsed.Summary.ReportingErrors != 1 || parsed.Summary.EventAccounting.Storage.RetentionReadiness != nil {
+			t.Fatalf("expected ReportingErrors=1 and nil RetentionReadiness for non-inspector storage, got %+v", parsed.Summary)
+		}
+	})
+
+	// 4. Nil Storage & nil Inspector means no storage was expected: ReportingErrors stays 0.
+	t.Run("nil_storage_no_error", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		reportPath := filepath.Join(tmpDir, "nil_storage_report.json")
+		ctx, cancel := context.WithCancel(context.Background())
+		_, dc := context.WithCancel(context.Background())
+		defer dc()
+		coord := NewShutdownCoordinator(cancel, dc, time.Second)
+		coord.Trigger("MEASUREMENT_COMPLETE")
+		rep := NewReporter(Config{ReportPath: reportPath, Duration: time.Second, Interval: time.Second}, nil)
+
+		if err := ExecuteShutdown(ShutdownParams{
+			Context:       ctx,
+			ShutdownCoord: coord,
+			Reporter:      rep,
+		}); err != nil {
+			t.Fatalf("expected clean shutdown with nil storage, got %v", err)
+		}
+		data, err := os.ReadFile(reportPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed Report
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		if parsed.Summary.ReportingErrors != 0 || parsed.Summary.EventAccounting.Storage.RetentionReadiness != nil {
+			t.Fatalf("expected ReportingErrors=0 and nil RetentionReadiness when no storage expected, got %+v", parsed.Summary)
+		}
+	})
+
+	// 5. Typed-nil Storage and typed-nil RetentionReadinessInspector do not panic and report unavailable once.
+	t.Run("typed_nil_interfaces_no_panic", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		reportPath1 := filepath.Join(tmpDir, "typed_nil_storage.json")
+		var typedNilSQLite *storage.SQLiteStorage
+		ctx, cancel := context.WithCancel(context.Background())
+		_, dc := context.WithCancel(context.Background())
+		defer dc()
+		coord := NewShutdownCoordinator(cancel, dc, time.Second)
+		coord.Trigger("MEASUREMENT_COMPLETE")
+		rep1 := NewReporter(Config{ReportPath: reportPath1, Duration: time.Second, Interval: time.Second}, nil)
+
+		if err := ExecuteShutdown(ShutdownParams{
+			Context:       ctx,
+			ShutdownCoord: coord,
+			Storage:       typedNilSQLite,
+			Reporter:      rep1,
+		}); err != nil {
+			t.Fatalf("expected no panic/error on typed-nil Storage, got %v", err)
+		}
+		data1, err := os.ReadFile(reportPath1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed1 Report
+		_ = json.Unmarshal(data1, &parsed1)
+		if parsed1.Summary.ReportingErrors != 1 || parsed1.Summary.EventAccounting.Storage.RetentionReadiness != nil {
+			t.Fatalf("expected ReportingErrors=1 and nil readiness for typed-nil Storage, got %+v", parsed1.Summary)
+		}
+
+		reportPath2 := filepath.Join(tmpDir, "typed_nil_inspector.json")
+		var typedNilInsp *orderRecordingStorage
+		rep2 := NewReporter(Config{ReportPath: reportPath2, Duration: time.Second, Interval: time.Second}, nil)
+		if err := ExecuteShutdown(ShutdownParams{
+			Context:                     ctx,
+			ShutdownCoord:               coord,
+			RetentionReadinessInspector: typedNilInsp,
+			Reporter:                    rep2,
+		}); err != nil {
+			t.Fatalf("expected no panic/error on typed-nil Inspector, got %v", err)
+		}
+		data2, err := os.ReadFile(reportPath2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed2 Report
+		_ = json.Unmarshal(data2, &parsed2)
+		if parsed2.Summary.ReportingErrors != 1 || parsed2.Summary.EventAccounting.Storage.RetentionReadiness != nil {
+			t.Fatalf("expected ReportingErrors=1 and nil readiness for typed-nil Inspector, got %+v", parsed2.Summary)
+		}
+	})
 }

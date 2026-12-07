@@ -21,3 +21,12 @@ Defines the contract between the edge agent and the central server.
 - **GET /v1/events** & **GET /v1/alerts**
   - These currently require a development-only `tenant_id` selector.
   - They are **not** using production authentication or authorization mechanisms yet.
+
+- **GET /v1/retention/readiness?tenant_id=<tenant>** (Stage 2 Read-Only Exposure)
+  - Exposes PostgreSQL retention-readiness metrics via `RetentionReadinessHandler` -> `Repository.InspectRetentionReadiness(ctx, tenantID)` (`server/internal/api/retention_readiness.go`, wired via `newServerMux` in `server/cmd/api/main.go`).
+  - Strictly `GET`-only (`405 Method Not Allowed` + `Allow: GET` otherwise), parses `r.URL.RawQuery` strictly via `url.ParseQuery` (`<= 512` B raw query bound), requires exact single valid `tenant_id` (`<= 128` chars, `^[a-zA-Z0-9-]+$`; `400 Bad Request` on missing/malformed/duplicate/semicolon-containing query params without global fallback), enforces an `8s` server-side query timeout (`context.WithTimeout` off `r.Context()`, strictly `< 15s` `WriteTimeout`), bounds response payload at `1 MiB`, sets `Cache-Control: no-store` and `Content-Type: application/json`, and returns generic `503 Service Unavailable` (including `> 1 MiB`, timeout, typed-nil repo, `nil` report, or tenant-scope mismatch) without leaking SQL/DB details.
+  - **Capability Distinction:**
+    1. **Readiness inspection (`InspectRetentionReadiness`)**: Read-only observation, now exposed over HTTP (`GET /v1/retention/readiness`).
+    2. **Dry-run preview (`PreviewCentralRetention`)**: Internal non-mutating `server/internal/db` helper only; NOT exposed as an HTTP route.
+    3. **Retention/archival/TTL execution**: NOT implemented and NOT authorized.
+  - **Security Posture**: `API_ADDR` defaults to loopback (`127.0.0.1:8081`); explicit operator `API_ADDR` configuration is required for trusted management/OT-SOC VLAN binding. Lacks Phase 9 PKI/`mTLS` hardening — neither loopback default nor `tenant_id` provides cryptographic authentication or tenant authorization; never expose to untrusted networks.

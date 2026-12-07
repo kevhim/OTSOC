@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"redcyberfox/agent/internal/interfaces"
 	"redcyberfox/pkg/events"
@@ -844,5 +845,99 @@ func TestSlice4C_RetentionReadiness_ConcurrentReadSafetyUnderRace(t *testing.T) 
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("concurrent readiness/preview error: %v", err)
+	}
+}
+
+func TestSlice4C_RetentionReadiness_ContextAwareLockAndCancellation(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "slice4c_lock_ctx.db")
+	s := NewSQLiteStorage(dbPath, "", 10*1024*1024)
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	ev1 := makeValidCanonicalEvent(8801, "tenant-lock", "proc", "process", "INFO", nil)
+	ev2 := makeValidCanonicalEvent(8802, "tenant-lock", "fs", "filesystem", "CRITICAL", nil)
+	for _, ev := range []*events.CanonicalEvent{ev1, ev2} {
+		if err := s.Store(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.StoreScanStatus(ctx, scanStatusRecordForEvent(ev1, events.ScanStatusCompleteNoFindings)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StoreScanStatus(ctx, scanStatusRecordForEvent(ev2, events.ScanStatusCompleteWithFindings)); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeDigest := captureSQLiteTableDigest(t, s.db)
+
+	// 1. Pre-canceled context returns promptly with context.Canceled and performs zero SQL work.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := s.InspectRetentionReadiness(canceledCtx); err == nil || !strings.Contains(err.Error(), context.Canceled.Error()) {
+		t.Fatalf("expected context.Canceled for pre-canceled context, got %v", err)
+	}
+
+	// 2. Holding s.mu blocks inspection ONLY until context deadline; no background goroutine retains lock wait.
+	s.mu.Lock()
+	timeoutCtx, cancelTO := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelTO()
+	start := time.Now()
+	errCh := make(chan error, 1)
+	go func() {
+		_, inspErr := s.InspectRetentionReadiness(timeoutCtx)
+		errCh <- inspErr
+	}()
+
+	var waitErr error
+	select {
+	case waitErr = <-errCh:
+	case <-time.After(time.Second):
+		s.mu.Unlock()
+		t.Fatal("InspectRetentionReadiness ignored context deadline while s.mu was held")
+	}
+	elapsed := time.Since(start)
+	if waitErr == nil || !strings.Contains(waitErr.Error(), context.DeadlineExceeded.Error()) {
+		s.mu.Unlock()
+		t.Fatalf("expected context.DeadlineExceeded under s.mu contention, got %v", waitErr)
+	}
+	if elapsed > 500*time.Millisecond {
+		s.mu.Unlock()
+		t.Fatalf("InspectRetentionReadiness blocked excessively (%v) past 40ms deadline", elapsed)
+	}
+	s.mu.Unlock()
+
+	// Immediately verify TryLock succeeds cleanly and subsequent healthy inspection recovers full counts.
+	if !s.mu.TryLock() {
+		t.Fatal("expected s.mu to remain uncontended after timed-out readiness call returned")
+	}
+	s.mu.Unlock()
+
+	rep, err := s.InspectRetentionReadiness(context.Background())
+	if err != nil {
+		t.Fatalf("expected subsequent healthy InspectRetentionReadiness to succeed, got %v", err)
+	}
+	if rep.ScanStatuses.TotalRows != 2 || rep.ScanStatuses.ByClass.ProtectedTotal.Rows != 1 {
+		t.Fatalf("unexpected readiness report after contention recovery: %+v", rep.ScanStatuses)
+	}
+	afterDigest := captureSQLiteTableDigest(t, s.db)
+	if !reflect.DeepEqual(beforeDigest, afterDigest) {
+		t.Fatalf("readiness inspection/timeout modified SQLite rows")
+	}
+
+	// 3. Closed storage fails safely without panic.
+	if err := s.Close(); err != nil {
+		t.Fatalf("close storage: %v", err)
+	}
+	if _, err := s.InspectRetentionReadiness(context.Background()); err == nil {
+		t.Fatal("expected error from InspectRetentionReadiness on closed storage")
+	}
+
+	// 4. Nil storage receiver fails safely without panic.
+	var nilStorage *SQLiteStorage
+	if _, err := nilStorage.InspectRetentionReadiness(context.Background()); err == nil {
+		t.Fatal("expected error from nil *SQLiteStorage.InspectRetentionReadiness")
 	}
 }

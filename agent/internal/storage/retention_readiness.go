@@ -10,14 +10,16 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
 
 const (
 	// Deterministic per-row structural and B-tree index overhead estimates in bytes for SQLite readiness reporting.
-	scanStatusEstimatedOverheadBytes  int64 = 96
-	evidenceRefEstimatedOverheadBytes int64 = 64
+	scanStatusEstimatedOverheadBytes   int64 = 96
+	evidenceRefEstimatedOverheadBytes  int64 = 64
+	retentionReadinessLockPollInterval       = 2 * time.Millisecond
 )
 
 func pendingGatedRetentionDecisions() []string {
@@ -417,6 +419,9 @@ func (s *SQLiteStorage) loadScanStatusRowsLocked(ctx context.Context, tenantFilt
 
 	var out []scanStatusInspectionRow
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var r scanStatusInspectionRow
 		var ackedInt int
 		var ackedAt, nextAttemptAt, lastErr, conflictReason, transportState string
@@ -488,7 +493,12 @@ func (s *SQLiteStorage) inspectScanStatusReadinessLocked(ctx context.Context, te
 	}
 
 	tenantMap := make(map[string]*TenantScanStatusReadiness)
-	for _, r := range rows {
+	for i, r := range rows {
+		if i&0x3f == 0 {
+			if err := ctx.Err(); err != nil {
+				return report, err
+			}
+		}
 		report.TotalRows++
 		report.TotalPayloadBytes += r.PayloadBytes
 		report.TotalEstimatedBytes += r.EstimatedBytes
@@ -677,6 +687,10 @@ func (s *SQLiteStorage) inspectSequenceLedgerReadinessLocked(ctx context.Context
 			return report, fmt.Errorf("discover tenant scan-status streams: %w", qErr)
 		}
 		for rows.Next() {
+			if err := ctx.Err(); err != nil {
+				rows.Close()
+				return report, err
+			}
 			var dev, gen string
 			if sErr := rows.Scan(&dev, &gen); sErr != nil {
 				rows.Close()
@@ -693,6 +707,9 @@ func (s *SQLiteStorage) inspectSequenceLedgerReadinessLocked(ctx context.Context
 
 	gapsByStream := make(map[streamKey][]SequenceGapRecord)
 	for _, g := range sum.Gaps {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
 		k := streamKey{g.DeviceID, g.StreamGenerationID}
 		if tenantFilter != "" && !allowedStreams[k] {
 			continue
@@ -713,6 +730,9 @@ func (s *SQLiteStorage) inspectSequenceLedgerReadinessLocked(ctx context.Context
 	}
 
 	for _, w := range sum.Watermarks {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
 		k := streamKey{w.DeviceID, w.StreamGenerationID}
 		if tenantFilter != "" && !allowedStreams[k] {
 			continue
@@ -875,6 +895,9 @@ func (s *SQLiteStorage) inspectFindingEvidenceReadinessLocked(ctx context.Contex
 
 	distinctPrunedFindings := make(map[string]bool)
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
 		var findID, srcID, tenID, sev, state, reason, updatedAt string
 		if err := rows.Scan(&findID, &srcID, &tenID, &sev, &state, &reason, &updatedAt); err != nil {
 			return report, err
@@ -955,6 +978,34 @@ func (s *SQLiteStorage) buildSchemaReconciliationLocked(ctx context.Context) (Re
 	}, nil
 }
 
+func (s *SQLiteStorage) tryLockContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.mu.TryLock() {
+		return nil
+	}
+	ticker := time.NewTicker(retentionReadinessLockPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			// Check ctx.Err before TryLock so an expired context does not steal the mutex after select ties.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if s.mu.TryLock() {
+				return nil
+			}
+		}
+	}
+}
+
 // InspectRetentionReadiness returns a read-only Slice 4C readiness report across scan statuses,
 // sequence ledger state, capacity pressure, and finding evidence references without mutating SQLite.
 func (s *SQLiteStorage) InspectRetentionReadiness(ctx context.Context) (*RetentionReadinessReport, error) {
@@ -964,10 +1015,24 @@ func (s *SQLiteStorage) InspectRetentionReadiness(ctx context.Context) (*Retenti
 // InspectRetentionReadinessForTenant returns a read-only Slice 4C readiness report scoped to tenantID
 // (or all tenants when tenantID is empty), preserving tenant isolation and never mutating SQLite.
 func (s *SQLiteStorage) InspectRetentionReadinessForTenant(ctx context.Context, tenantID string) (*RetentionReadinessReport, error) {
-	s.mu.Lock()
+	if s == nil {
+		return nil, errors.New("DEGRADED_STORAGE: storage instance is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := s.tryLockContext(ctx); err != nil {
+		return nil, err
+	}
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.db == nil {
 		return nil, errors.New("DEGRADED_STORAGE: DB not initialized")
+	}
+	if err := s.db.PingContext(ctx); err != nil {
+		return nil, fmt.Errorf("DEGRADED_STORAGE: DB unavailable or closed: %w", err)
 	}
 
 	return s.inspectRetentionReadinessLocked(ctx, strings.TrimSpace(tenantID), s.statusRetention, s.sequenceBounds)
@@ -979,16 +1044,28 @@ func (s *SQLiteStorage) inspectRetentionReadinessLocked(
 	statusCfg ProtectedStatusRetentionConfig,
 	seqBounds SequenceLedgerBounds,
 ) (*RetentionReadinessReport, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	schemaRec, err := s.buildSchemaReconciliationLocked(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	scanReport, err := s.inspectScanStatusReadinessLocked(ctx, tenantFilter, statusCfg)
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	seqReport, err := s.inspectSequenceLedgerReadinessLocked(ctx, tenantFilter, seqBounds)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	evReport, err := s.inspectFindingEvidenceReadinessLocked(ctx, tenantFilter)

@@ -953,6 +953,10 @@ func (s *SQLiteStorage) inspectSequenceLedgerLocked(ctx context.Context) (*Seque
 		return nil, err
 	}
 	for wRows.Next() {
+		if err := ctx.Err(); err != nil {
+			wRows.Close()
+			return nil, err
+		}
 		var w StreamWatermarkRecord
 		if err := wRows.Scan(&w.DeviceID, &w.StreamGenerationID, &w.ContiguousPrefixSeq,
 			&w.ScannedTotal, &w.PrunedUnscannedTotal, &w.NonScannableTotal, &w.UpdatedAt); err != nil {
@@ -977,6 +981,10 @@ func (s *SQLiteStorage) inspectSequenceLedgerLocked(ctx context.Context) (*Seque
 		return nil, err
 	}
 	for stRows.Next() {
+		if err := ctx.Err(); err != nil {
+			stRows.Close()
+			return nil, err
+		}
 		var st SequenceStateRecord
 		if err := stRows.Scan(&st.DeviceID, &st.StreamGenerationID, &st.SeqNo, &st.TenantID, &st.SourceEventID,
 			&st.Disposition, &st.ScanStatus, &st.CreatedAt, &st.UpdatedAt); err != nil {
@@ -1000,6 +1008,10 @@ func (s *SQLiteStorage) inspectSequenceLedgerLocked(ctx context.Context) (*Seque
 		return nil, err
 	}
 	for gRows.Next() {
+		if err := ctx.Err(); err != nil {
+			gRows.Close()
+			return nil, err
+		}
 		var g SequenceGapRecord
 		if err := gRows.Scan(&g.DeviceID, &g.StreamGenerationID, &g.SeqStart, &g.SeqEnd, &g.Disposition, &g.GapReason, &g.DetectedAt); err != nil {
 			gRows.Close()
@@ -1027,6 +1039,9 @@ func (s *SQLiteStorage) inspectSequenceLedgerLocked(ctx context.Context) (*Seque
 	}
 
 	for i := range summary.Watermarks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		w := &summary.Watermarks[i]
 		k := streamKey{w.DeviceID, w.StreamGenerationID}
 		sList := statesByStream[k]
