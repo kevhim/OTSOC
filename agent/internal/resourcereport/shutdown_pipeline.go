@@ -37,6 +37,7 @@ type ShutdownParams struct {
 	IngestWait                  *sync.WaitGroup
 	Forwarder                   interfaces.Stopper
 	MeasureJoin                 func() error
+	SupervisorStop              func() error
 	PreStorageCloseFlush        func(context.Context) error
 	Storage                     interfaces.Storage
 	RawDB                       *sql.DB
@@ -101,6 +102,14 @@ func ExecuteShutdown(params ShutdownParams) error {
 		if err := params.MeasureJoin(); err != nil {
 			log.Printf("ERROR: [Shutdown] Measurement runner error: %v", err)
 			shutdownErrors = append(shutdownErrors, fmt.Errorf("measurement runner: %w", err))
+		}
+	}
+
+	// 5a. Stop runtime governor supervisor before external loss flush and SQLite close
+	if params.SupervisorStop != nil {
+		if err := params.SupervisorStop(); err != nil {
+			log.Printf("ERROR: [Shutdown] Governor supervisor stop error: %v", err)
+			shutdownErrors = append(shutdownErrors, fmt.Errorf("governor supervisor: %w", err))
 		}
 	}
 

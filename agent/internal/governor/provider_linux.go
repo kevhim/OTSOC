@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"runtime"
@@ -13,14 +14,21 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"redcyberfox/agent/internal/cgroup"
 )
 
 type linuxProvider struct {
-	mu           sync.Mutex
-	storagePaths []string
-	numCPU       int
-	nowFunc      func() time.Time
-	pageSize     int
+	mu             sync.Mutex
+	storagePaths   []string
+	effectiveCPUs  float64
+	cpuCapRes      cgroup.Resolution
+	cpuCapErr      error
+	resolveCPU     func() (cgroup.Resolution, error)
+	warnf          func(format string, args ...any)
+	lastCPUWarnMsg string
+	nowFunc        func() time.Time
+	pageSize       int
 
 	lastCPUSampleTime time.Time
 	lastProcessTime   int64
@@ -36,20 +44,72 @@ type linuxProvider struct {
 
 // NewLinuxProvider creates a new OSResourceProvider for Linux.
 func NewLinuxProvider(storagePaths []string, now func() time.Time) (OSResourceProvider, error) {
+	return newLinuxProviderWithResolver(storagePaths, now, cgroup.DetectEffectiveCPUs, log.Printf)
+}
+
+func newLinuxProviderWithResolver(
+	storagePaths []string,
+	now func() time.Time,
+	resolveCPU func() (cgroup.Resolution, error),
+	warnf func(format string, args ...any),
+) (*linuxProvider, error) {
 	if now == nil {
 		now = time.Now
 	}
+	if resolveCPU == nil {
+		resolveCPU = cgroup.DetectEffectiveCPUs
+	}
+
 	paths := make([]string, len(storagePaths))
 	copy(paths, storagePaths)
-	return &linuxProvider{
+	p := &linuxProvider{
 		storagePaths: paths,
-		numCPU:       runtime.NumCPU(),
+		resolveCPU:   resolveCPU,
+		warnf:        warnf,
 		nowFunc:      now,
 		pageSize:     os.Getpagesize(),
 		readStatm:    defaultReadStatm,
 		readIo:       defaultReadIo,
 		getrusage:    defaultGetrusage,
-	}, nil
+	}
+	p.refreshCPUCapacityLocked()
+	return p, nil
+}
+
+func (p *linuxProvider) refreshCPUCapacityLocked() {
+	if p.resolveCPU == nil {
+		return
+	}
+	res, resolveErr := p.resolveCPU()
+	effectiveCPUs := res.Cores
+	if math.IsNaN(effectiveCPUs) || math.IsInf(effectiveCPUs, 0) || effectiveCPUs <= 0 {
+		fallback := runtime.NumCPU()
+		if fallback <= 0 {
+			fallback = 1
+		}
+		effectiveCPUs = float64(fallback)
+	}
+	p.effectiveCPUs = effectiveCPUs
+	p.cpuCapRes = res
+	p.cpuCapErr = resolveErr
+
+	var warnMsg string
+	if resolveErr != nil {
+		warnMsg = fmt.Sprintf("[Governor LinuxProvider] Warning: Linux cgroup CPU metadata issue (%v); confidence=%s source=%s cores=%.3f",
+			resolveErr, res.Confidence, res.Source, effectiveCPUs)
+	} else if res.Confidence != "" && res.Confidence != cgroup.CapacityKnown {
+		warnMsg = fmt.Sprintf("[Governor LinuxProvider] Warning: Linux CPU capacity fallback active (confidence=%s source=%s cores=%.3f): %s",
+			res.Confidence, res.Source, effectiveCPUs, res.EstimateReason)
+	}
+
+	if warnMsg != "" && warnMsg != p.lastCPUWarnMsg {
+		p.lastCPUWarnMsg = warnMsg
+		if p.warnf != nil {
+			p.warnf("%s", warnMsg)
+		}
+	} else if warnMsg == "" {
+		p.lastCPUWarnMsg = ""
+	}
 }
 
 // NewOSResourceProvider creates an OSResourceProvider for the current platform (Linux).
@@ -88,14 +148,14 @@ func defaultGetrusage() (int64, error) {
 	return int64(usage.Utime.Sec+usage.Stime.Sec)*1000000 + int64(usage.Utime.Usec+usage.Stime.Usec), nil
 }
 
-func normalizeCPULinux(elapsedProcUs, elapsedWallNs int64, numCPU int) (float64, bool) {
-	if elapsedWallNs <= 0 || elapsedProcUs < 0 || numCPU <= 0 || elapsedProcUs > math.MaxInt64/1000 {
+func normalizeCPULinux(elapsedProcUs, elapsedWallNs int64, effectiveCPUs float64) (float64, bool) {
+	if elapsedWallNs <= 0 || elapsedProcUs < 0 || math.IsNaN(effectiveCPUs) || math.IsInf(effectiveCPUs, 0) || effectiveCPUs <= 0 || elapsedProcUs > math.MaxInt64/1000 {
 		return 0.0, false
 	}
 
 	elapsedProcNs := elapsedProcUs * 1000
 	cpuFraction := float64(elapsedProcNs) / float64(elapsedWallNs)
-	cpuPercent := (cpuFraction / float64(numCPU)) * 100.0
+	cpuPercent := (cpuFraction / effectiveCPUs) * 100.0
 
 	if cpuPercent > 100.0 {
 		cpuPercent = 100.0
@@ -106,13 +166,27 @@ func normalizeCPULinux(elapsedProcUs, elapsedWallNs int64, numCPU int) (float64,
 
 func accumulateStorageSize(totalUsed uint64, fileSize int64) (uint64, error) {
 	if fileSize < 0 {
-		return 0, fmt.Errorf("negative file size: %d", fileSize)
+		return 0, fmt.Errorf("%w: negative file size: %d", ErrMalformedStorageMetadata, fileSize)
 	}
 	fileSizeBytes := uint64(fileSize)
 	if fileSizeBytes > math.MaxUint64-totalUsed {
-		return 0, fmt.Errorf("storage size addition overflow: %d + %d exceeds math.MaxUint64", totalUsed, fileSizeBytes)
+		return 0, fmt.Errorf("%w: storage size addition overflow: %d + %d exceeds math.MaxUint64", ErrMalformedStorageMetadata, totalUsed, fileSizeBytes)
 	}
 	return totalUsed + fileSizeBytes, nil
+}
+
+// LastCPUCapacity returns the resolved denominator confidence and provenance from
+// the most recent Linux cgroup CPU capacity refresh.
+func (p *linuxProvider) LastCPUCapacity() CPUCapacityMetadata {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return CPUCapacityMetadata{
+		Confidence:     p.cpuCapRes.Confidence,
+		EffectiveCores: p.cpuCapRes.Cores,
+		Source:         p.cpuCapRes.Source,
+		Reason:         p.cpuCapRes.EstimateReason,
+		Err:            p.cpuCapErr,
+	}
 }
 
 func (p *linuxProvider) SampleCPU(ctx context.Context) (ValidFloat64, time.Time, error) {
@@ -124,6 +198,8 @@ func (p *linuxProvider) SampleCPU(ctx context.Context) (ValidFloat64, time.Time,
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	p.refreshCPUCapacityLocked()
 
 	sampledAt := p.nowFunc()
 
@@ -144,7 +220,7 @@ func (p *linuxProvider) SampleCPU(ctx context.Context) (ValidFloat64, time.Time,
 	p.lastCPUSampleTime = sampledAt
 	p.lastProcessTime = totalUs
 
-	cpuPercent, valid := normalizeCPULinux(elapsedProcUs, elapsedWallNs, p.numCPU)
+	cpuPercent, valid := normalizeCPULinux(elapsedProcUs, elapsedWallNs, p.effectiveCPUs)
 
 	return ValidFloat64{Valid: valid, Value: cpuPercent}, sampledAt, nil
 }
@@ -198,10 +274,12 @@ func (p *linuxProvider) SampleStorage(ctx context.Context) (ValidUint64, ValidFl
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	p.refreshCPUCapacityLocked()
+
 	sampledAt := p.nowFunc()
 
 	if len(p.storagePaths) == 0 {
-		return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("storage paths configuration is empty: at least one regular file path must be configured")
+		return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("%w: storage paths configuration is empty: at least one regular file path must be configured", ErrMalformedStorageMetadata)
 	}
 
 	var totalUsed uint64
@@ -212,9 +290,9 @@ func (p *linuxProvider) SampleStorage(ctx context.Context) (ValidUint64, ValidFl
 		}
 		if !info.Mode().IsRegular() {
 			if info.IsDir() {
-				return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("storage path %s is a directory, which is prohibited", path)
+				return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("%w: storage path %s is a directory, which is prohibited", ErrMalformedStorageMetadata, path)
 			}
-			return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("storage path %s is not a regular file, which is prohibited", path)
+			return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("%w: storage path %s is not a regular file, which is prohibited", ErrMalformedStorageMetadata, path)
 		}
 		var accErr error
 		totalUsed, accErr = accumulateStorageSize(totalUsed, info.Size())
@@ -246,7 +324,7 @@ func (p *linuxProvider) SampleStorage(ctx context.Context) (ValidUint64, ValidFl
 	}
 
 	if !found {
-		return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("write_bytes not found in /proc/self/io")
+		return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("%w: write_bytes not found in /proc/self/io", ErrMalformedStorageMetadata)
 	}
 
 	var writeBps float64

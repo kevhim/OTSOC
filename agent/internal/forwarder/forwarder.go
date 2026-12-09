@@ -58,6 +58,7 @@ type Forwarder struct {
 	started      bool
 	stopped      bool
 	networkState atomic.Uint32
+	networkHook  atomic.Pointer[func(governor.NetworkState)]
 
 	accMu                                sync.Mutex
 	attemptsTotal                        uint64
@@ -134,6 +135,35 @@ func (f *Forwarder) NetworkState() governor.NetworkState {
 		return governor.NetworkOffline
 	default:
 		return governor.NetworkUnknown
+	}
+}
+
+// SetNetworkStateHook registers a lock-free callback invoked when Forwarder
+// connectivity transitions between states (e.g., ONLINE <-> OFFLINE).
+func (f *Forwarder) SetNetworkStateHook(fn func(governor.NetworkState)) {
+	if fn == nil {
+		f.networkHook.Store(nil)
+		return
+	}
+	f.networkHook.Store(&fn)
+}
+
+func (f *Forwarder) updateNetworkState(next uint32) {
+	prev := f.networkState.Swap(next)
+	if prev == next {
+		return
+	}
+	if ptr := f.networkHook.Load(); ptr != nil && *ptr != nil {
+		var st governor.NetworkState
+		switch next {
+		case networkOnline:
+			st = governor.NetworkOnline
+		case networkOffline:
+			st = governor.NetworkOffline
+		default:
+			st = governor.NetworkUnknown
+		}
+		(*ptr)(st)
 	}
 }
 
@@ -271,7 +301,7 @@ func (f *Forwarder) sendEvent(ctx context.Context, event *events.CanonicalEvent)
 	resp, err := f.httpClient.Do(req)
 	if err != nil {
 		if ctx.Err() == nil {
-			f.networkState.Store(networkOffline)
+			f.updateNetworkState(networkOffline)
 		}
 		f.accMu.Lock()
 		f.retryTotal++
@@ -282,7 +312,7 @@ func (f *Forwarder) sendEvent(ctx context.Context, event *events.CanonicalEvent)
 		return
 	}
 	defer resp.Body.Close()
-	f.networkState.Store(networkOnline)
+	f.updateNetworkState(networkOnline)
 
 	// Bounded response read to prevent memory exhaustion on oversized upstream bodies
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -629,7 +659,7 @@ func (f *Forwarder) sendScanStatusChunk(
 	resp, err := f.httpClient.Do(req)
 	if err != nil {
 		if ctx.Err() == nil {
-			f.networkState.Store(networkOffline)
+			f.updateNetworkState(networkOffline)
 		}
 		f.accMu.Lock()
 		f.statusRetryTotal++
@@ -638,7 +668,7 @@ func (f *Forwarder) sendScanStatusChunk(
 		return
 	}
 	defer resp.Body.Close()
-	f.networkState.Store(networkOnline)
+	f.updateNetworkState(networkOnline)
 
 	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxScanStatusResponseBytes))
 

@@ -1184,3 +1184,57 @@ func TestExecuteShutdown_RetentionReadinessNilReportPrecedenceNonInspectorAndTyp
 		}
 	})
 }
+
+func TestExecuteShutdown_StopsSupervisorBeforeStorageFlushAndClose(t *testing.T) {
+	tmpDir := t.TempDir()
+	reportPath := filepath.Join(tmpDir, "supervisor_shutdown_order.json")
+
+	var mu sync.Mutex
+	var order []string
+	mockDB := &orderRecordingStorage{
+		mu:     &mu,
+		events: &order,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	_, drainCancel := context.WithCancel(context.Background())
+	defer drainCancel()
+	coord := NewShutdownCoordinator(cancel, drainCancel, time.Second)
+	coord.Trigger("SIGINT")
+
+	rep := NewReporter(Config{ReportPath: reportPath, Duration: time.Second, Interval: time.Second}, nil)
+
+	if err := ExecuteShutdown(ShutdownParams{
+		Context:       ctx,
+		ShutdownCoord: coord,
+		Collectors:    []interfaces.Stopper{&orderRecordingStopper{label: "collector.stop", mu: &mu, events: &order}},
+		Forwarder:     &orderRecordingStopper{label: "forwarder.stop", mu: &mu, events: &order},
+		MeasureJoin: func() error {
+			mu.Lock()
+			order = append(order, "measure.join")
+			mu.Unlock()
+			return nil
+		},
+		SupervisorStop: func() error {
+			mu.Lock()
+			order = append(order, "supervisor.stop")
+			mu.Unlock()
+			return nil
+		},
+		PreStorageCloseFlush: func(context.Context) error {
+			mu.Lock()
+			order = append(order, "pre_storage_flush")
+			mu.Unlock()
+			return nil
+		},
+		Storage:  mockDB,
+		Reporter: rep,
+	}); err != nil {
+		t.Fatalf("expected clean shutdown, got %v", err)
+	}
+
+	wantOrder := []string{"collector.stop", "forwarder.stop", "measure.join", "supervisor.stop", "pre_storage_flush", "inspect_retention_readiness", "storage.close"}
+	if !reflect.DeepEqual(order, wantOrder) {
+		t.Fatalf("shutdown ordering violated:\ngot:  %v\nwant: %v", order, wantOrder)
+	}
+}

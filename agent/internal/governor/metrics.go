@@ -5,6 +5,8 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"redcyberfox/agent/internal/cgroup"
 )
 
 type EventPriority string
@@ -42,6 +44,10 @@ type EventCategory struct {
 
 type MetricsSnapshot struct {
 	AgentCPUPercent            ValidFloat64
+	CPUConfidence              cgroup.CapacityConfidence
+	CPUAuthoritative           bool
+	CPUCapacityCores           float64
+	CPUCapacitySource          string
 	AgentRSSBytes              ValidUint64
 	QueueDepthCount            ValidUint64
 	QueueOldestEventAgeSeconds ValidFloat64
@@ -66,8 +72,12 @@ type MetricsSnapshot struct {
 type GovernorMetrics struct {
 	mu sync.Mutex
 
-	agentCPUPercent ValidFloat64
-	agentRSSBytes   ValidUint64
+	agentCPUPercent   ValidFloat64
+	cpuConfidence     cgroup.CapacityConfidence
+	cpuAuthoritative  bool
+	cpuCapacityCores  float64
+	cpuCapacitySource string
+	agentRSSBytes     ValidUint64
 
 	queueDepthCount        ValidUint64
 	queueOldestEventAgeSec ValidFloat64
@@ -109,6 +119,17 @@ func (m *GovernorMetrics) UpdateCPU(v ValidFloat64) error {
 	defer m.mu.Unlock()
 	m.agentCPUPercent = v
 	return nil
+}
+
+// UpdateCPUCapacity records the denominator confidence and provenance associated
+// with recent CPU samples without altering normalized CPU percentages.
+func (m *GovernorMetrics) UpdateCPUCapacity(meta CPUCapacityMetadata) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cpuConfidence = meta.Confidence
+	m.cpuAuthoritative = meta.Confidence == cgroup.CapacityKnown
+	m.cpuCapacityCores = meta.EffectiveCores
+	m.cpuCapacitySource = meta.Source
 }
 
 func (m *GovernorMetrics) UpdateMemory(v ValidUint64) {
@@ -194,6 +215,10 @@ func (m *GovernorMetrics) Snapshot() MetricsSnapshot {
 
 	snap := MetricsSnapshot{
 		AgentCPUPercent:            m.agentCPUPercent,
+		CPUConfidence:              m.cpuConfidence,
+		CPUAuthoritative:           m.cpuAuthoritative,
+		CPUCapacityCores:           m.cpuCapacityCores,
+		CPUCapacitySource:          m.cpuCapacitySource,
 		AgentRSSBytes:              m.agentRSSBytes,
 		QueueDepthCount:            m.queueDepthCount,
 		QueueOldestEventAgeSeconds: m.queueOldestEventAgeSec,

@@ -74,6 +74,8 @@ type EventQueue struct {
 	pressureEpisodes       atomic.Uint64
 	timeSpentFull          time.Duration
 	fullStartTime          time.Time
+	pressureHook           func(urgent bool)
+	pressureLevel          int
 }
 
 // New creates an initialized EventQueue with fixed capacity and bounded waiter capacity.
@@ -149,7 +151,11 @@ func (q *EventQueue) Enqueue(ctx context.Context, ev *events.CanonicalEvent) err
 		if wasEmpty {
 			q.notEmpty.Signal()
 		}
+		hook, firePressure, urgent := q.evaluatePressureEdgeLocked()
 		q.mu.Unlock()
+		if firePressure && hook != nil {
+			hook(urgent)
+		}
 		return nil
 	}
 
@@ -223,7 +229,11 @@ func (q *EventQueue) TryEnqueue(ev *events.CanonicalEvent) (bool, error) {
 		if wasEmpty {
 			q.notEmpty.Signal()
 		}
+		hook, firePressure, urgent := q.evaluatePressureEdgeLocked()
 		q.mu.Unlock()
+		if firePressure && hook != nil {
+			hook(urgent)
+		}
 		return true, nil
 	}
 	sink := q.lossSink
@@ -388,6 +398,41 @@ func (q *EventQueue) SetAdapterBlockedHook(fn func(ev *events.CanonicalEvent)) {
 	q.adapterBlockedHook = fn
 }
 
+// SetPressureHook registers a non-blocking callback invoked strictly after q.mu
+// is released when queue saturation crosses >=70% / >=90% / 100% upward (urgent=true)
+// or recovers below 65% (urgent=false).
+func (q *EventQueue) SetPressureHook(fn func(urgent bool)) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.pressureHook = fn
+}
+
+func (q *EventQueue) evaluatePressureEdgeLocked() (func(urgent bool), bool, bool) {
+	if q.capacity <= 0 {
+		return nil, false, false
+	}
+	sat := float64(q.count) / float64(q.capacity)
+	hook := q.pressureHook
+	switch {
+	case q.count >= q.capacity || sat >= 0.90:
+		if q.pressureLevel < 2 {
+			q.pressureLevel = 2
+			return hook, hook != nil, true
+		}
+	case sat >= 0.70:
+		if q.pressureLevel < 1 {
+			q.pressureLevel = 1
+			return hook, hook != nil, true
+		}
+	case sat < 0.65:
+		if q.pressureLevel > 0 {
+			q.pressureLevel = 0
+			return hook, hook != nil, false
+		}
+	}
+	return nil, false, false
+}
+
 func (q *EventQueue) inPump() {
 	for ev := range q.inCh {
 		if ev == nil {
@@ -430,7 +475,11 @@ func (q *EventQueue) enqueueFromAdapter(ev *events.CanonicalEvent) error {
 		if wasEmpty {
 			q.notEmpty.Signal()
 		}
+		hook, firePressure, urgent := q.evaluatePressureEdgeLocked()
 		q.mu.Unlock()
+		if firePressure && hook != nil {
+			hook(urgent)
+		}
 		return nil
 	}
 
@@ -470,7 +519,11 @@ func (q *EventQueue) enqueueFromAdapter(ev *events.CanonicalEvent) error {
 		}
 		q.adapterHeldEvent = nil
 		q.adapterWaiting = false
+		hook, firePressure, urgent := q.evaluatePressureEdgeLocked()
 		q.mu.Unlock()
+		if firePressure && hook != nil {
+			hook(urgent)
+		}
 		return nil
 	}
 
@@ -539,6 +592,10 @@ func (q *EventQueue) outPump() {
 		} else {
 			q.admissionAvailable.Signal()
 		}
+		hook, firePressure, urgent := q.evaluatePressureEdgeLocked()
 		q.mu.Unlock()
+		if firePressure && hook != nil {
+			hook(urgent)
+		}
 	}
 }

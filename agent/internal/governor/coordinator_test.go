@@ -300,8 +300,14 @@ func TestCoordinator_MissingStorageBudgetBlocked(t *testing.T) {
 	if !res.StorageBlocked {
 		t.Error("expected StorageBlocked to be true")
 	}
-	if res.Evaluated {
-		t.Error("expected Evaluated to be false when storage budget contract is unresolved")
+	if res.StorageState != StorageStateUnconfigured {
+		t.Errorf("expected StorageState=%s, got %s", StorageStateUnconfigured, res.StorageState)
+	}
+	if res.StorageEvaluated {
+		t.Error("expected StorageEvaluated to be false when storage budget is unconfigured")
+	}
+	if !res.Evaluated || !res.EvaluatedDimensions.CPU || !res.EvaluatedDimensions.Memory || !res.EvaluatedDimensions.Queue {
+		t.Errorf("expected CPU/Memory/Queue independent evaluation when storage budget is unconfigured, got evaluated=%v dims=%+v", res.Evaluated, res.EvaluatedDimensions)
 	}
 	if !math.IsNaN(res.Signals.StoragePressure) {
 		t.Errorf("expected NaN StoragePressure when budget missing, got %v", res.Signals.StoragePressure)
@@ -1005,12 +1011,19 @@ func TestCoordinator_StartupBaselineAndUnresolvedBudget(t *testing.T) {
 	if !res2.Ready {
 		t.Error("step 2 expected Ready to be true after CPU baseline primed")
 	}
-	// Crucial invariant: missing storage budget blocks evaluation of ALL signals
-	if res2.Evaluated {
-		t.Error("step 2 expected Evaluated to be false because StorageBlocked blocks governor evaluation")
+	// Design 3: unconfigured storage blocks ONLY storage evaluation while allowing
+	// CPU, Memory, and Queue dimensions to be evaluated independently.
+	if !res2.Evaluated || !res2.EvaluatedDimensions.CPU || !res2.EvaluatedDimensions.Memory || !res2.EvaluatedDimensions.Queue {
+		t.Errorf("step 2 expected independent CPU/Memory/Queue evaluation even while StorageBlocked, got evaluated=%v dims=%+v", res2.Evaluated, res2.EvaluatedDimensions)
+	}
+	if res2.StorageEvaluated || res2.EvaluatedDimensions.Storage {
+		t.Error("step 2 expected StorageEvaluated to be false while budget is unconfigured")
 	}
 	if !res2.StorageBlocked {
 		t.Error("step 2 expected StorageBlocked to be true")
+	}
+	if res2.StorageState != StorageStateUnconfigured {
+		t.Errorf("step 2 expected StorageState=%s, got %s", StorageStateUnconfigured, res2.StorageState)
 	}
 	if gov.CurrentState() != StateNormal {
 		t.Errorf("expected governor to remain StateNormal without false emergency, got: %v", gov.CurrentState())

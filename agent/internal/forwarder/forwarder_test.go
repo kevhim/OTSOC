@@ -409,3 +409,47 @@ func TestForwarder_409Conflict_MovesToDLQWithoutRetrying(t *testing.T) {
 		t.Fatalf("expected 0 retries/removals on HTTP 409 conflict, failed=%v removed=%v", store.failed, store.removed)
 	}
 }
+
+func TestForwarder_NetworkStateHookTransitionsOnly(t *testing.T) {
+	store := &MockStorage{
+		events: []*events.CanonicalEvent{
+			{EventID: "ev-net-1", TenantID: "tenant-1", DeviceID: "dev-1"},
+			{EventID: "ev-net-2", TenantID: "tenant-1", DeviceID: "dev-1"},
+		},
+	}
+	var failTransport bool
+	var mu sync.Mutex
+	var transitions []governor.NetworkState
+
+	f := NewForwarder("http://example.invalid", "tenant-1", store)
+	f.httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if failTransport {
+			return nil, errors.New("dial tcp: unreachable")
+		}
+		return &http.Response{
+			StatusCode: http.StatusAccepted,
+			Body:       io.NopCloser(strings.NewReader("")),
+			Header:     make(http.Header),
+		}, nil
+	})
+	f.SetNetworkStateHook(func(st governor.NetworkState) {
+		mu.Lock()
+		transitions = append(transitions, st)
+		mu.Unlock()
+	})
+
+	// 1. Two consecutive offline errors: only UNKNOWN -> OFFLINE fires once.
+	failTransport = true
+	f.processPending(context.Background())
+	f.processPending(context.Background())
+
+	// 2. Recovery online: only OFFLINE -> ONLINE fires once across remaining events.
+	failTransport = false
+	f.processPending(context.Background())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(transitions) != 2 || transitions[0] != governor.NetworkOffline || transitions[1] != governor.NetworkOnline {
+		t.Fatalf("expected [OFFLINE, ONLINE] edge transitions only, got %v", transitions)
+	}
+}

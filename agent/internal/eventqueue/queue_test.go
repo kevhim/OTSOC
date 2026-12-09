@@ -983,3 +983,63 @@ func TestEventQueue_ExternalLossSinkNonBlockingAndUnlocked(t *testing.T) {
 		t.Fatalf("waiter failed: %v", wErr)
 	}
 }
+
+func TestEventQueue_PressureHookUnlockedAndHysteresis(t *testing.T) {
+	q := New(10, 2)
+	defer q.Close()
+
+	var mu sync.Mutex
+	var edges []bool
+	var observedDepths []uint64
+
+	q.SetPressureHook(func(urgent bool) {
+		// Calling Depth(), Capacity(), OldestEventAge(), and TryEnqueue inside the hook
+		// re-enters q.mu; this would immediately deadlock if q.mu were still held.
+		d := q.Depth()
+		_ = q.Capacity()
+		_ = q.OldestEventAge()
+
+		mu.Lock()
+		edges = append(edges, urgent)
+		observedDepths = append(observedDepths, d.Value)
+		mu.Unlock()
+	})
+
+	ctx := context.Background()
+	for i := 1; i <= 10; i++ {
+		if err := q.Enqueue(ctx, &events.CanonicalEvent{EventID: fmt.Sprintf("edge-%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mu.Lock()
+	if len(edges) != 2 || !edges[0] || !edges[1] {
+		mu.Unlock()
+		t.Fatalf("expected exactly two upward urgent edges (>=70%% and >=90%%/100%%), got %v (depths=%v)", edges, observedDepths)
+	}
+	mu.Unlock()
+
+	// Drain 3 events -> depth drops to 7 (70%), MUST NOT clear hysteresis yet (>= 65%).
+	for i := 0; i < 3; i++ {
+		<-q.Out()
+	}
+	// Trigger one more pop to drain to 6 (60% < 65%) -> wait briefly for outLoop to release q.mu.
+	<-q.Out()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(edges)
+		mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(edges) != 3 || edges[2] {
+		t.Fatalf("expected third edge urgent=false on recovery <65%%, got %v (depths=%v)", edges, observedDepths)
+	}
+}

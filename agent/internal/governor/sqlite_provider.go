@@ -6,6 +6,8 @@ import (
 	"math"
 	"os"
 	"time"
+
+	"redcyberfox/agent/internal/cgroup"
 )
 
 // NewSQLiteResourceProvider measures the same DB, WAL, and SHM footprint used by
@@ -27,6 +29,15 @@ type sqliteResourceProvider struct {
 	dbPath string
 }
 
+func (p *sqliteResourceProvider) LastCPUCapacity() CPUCapacityMetadata {
+	if capProv, ok := p.OSResourceProvider.(CPUCapacityProvider); ok {
+		return capProv.LastCPUCapacity()
+	}
+	return CPUCapacityMetadata{
+		Confidence: cgroup.CapacityKnown,
+	}
+}
+
 func (p *sqliteResourceProvider) SampleStorage(ctx context.Context) (ValidUint64, ValidFloat64, time.Time, error) {
 	used, writeRate, sampledAt, err := p.OSResourceProvider.SampleStorage(ctx)
 	if err != nil || !used.Valid {
@@ -46,11 +57,11 @@ func (p *sqliteResourceProvider) SampleStorage(ctx context.Context) (ValidUint64
 			return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("stat SQLite sidecar %s: %w", path, err)
 		}
 		if !info.Mode().IsRegular() || info.Size() < 0 {
-			return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("SQLite sidecar %s is not a regular file", path)
+			return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("%w: SQLite sidecar %s is not a regular file", ErrMalformedStorageMetadata, path)
 		}
 		size := uint64(info.Size())
 		if size > math.MaxUint64-used.Value {
-			return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("SQLite footprint exceeds uint64")
+			return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("%w: SQLite footprint exceeds uint64", ErrMalformedStorageMetadata)
 		}
 		used.Value += size
 	}

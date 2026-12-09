@@ -2,8 +2,33 @@ package governor
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	"redcyberfox/agent/internal/cgroup"
 )
+
+// ErrMalformedStorageMetadata identifies deterministic storage metadata validation
+// failures (non-regular files, directories, negative sizes, overflows, missing
+// expected fields in /proc/self/io, empty path configuration) as distinct from
+// transient OS runtime I/O errors or unavailable metrics.
+var ErrMalformedStorageMetadata = errors.New("malformed storage metadata")
+
+// CPUCapacityMetadata records the resolved effective CPU capacity and confidence
+// tier for the most recent OS CPU sample.
+type CPUCapacityMetadata struct {
+	Confidence     cgroup.CapacityConfidence
+	EffectiveCores float64
+	Source         string
+	Reason         string
+	Err            error
+}
+
+// CPUCapacityProvider is an optional capability interface implemented by OS
+// resource providers that resolve CPU capacity with explicit confidence tiers.
+type CPUCapacityProvider interface {
+	LastCPUCapacity() CPUCapacityMetadata
+}
 
 // OSResourceProvider defines the platform-neutral contract for gathering operating system telemetry
 // for the agent process. Implementations are expected to be OS-specific (Windows, Linux, etc.).

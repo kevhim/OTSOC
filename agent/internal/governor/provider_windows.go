@@ -142,11 +142,11 @@ func normalizeCPU(elapsedProcUnits, elapsedWallNs int64, numCPU int) (float64, b
 
 func accumulateStorageSize(totalUsed uint64, fileSize int64) (uint64, error) {
 	if fileSize < 0 {
-		return 0, fmt.Errorf("negative file size: %d", fileSize)
+		return 0, fmt.Errorf("%w: negative file size: %d", ErrMalformedStorageMetadata, fileSize)
 	}
 	fileSizeBytes := uint64(fileSize)
 	if fileSizeBytes > math.MaxUint64-totalUsed {
-		return 0, fmt.Errorf("storage size addition overflow: %d + %d exceeds math.MaxUint64", totalUsed, fileSizeBytes)
+		return 0, fmt.Errorf("%w: storage size addition overflow: %d + %d exceeds math.MaxUint64", ErrMalformedStorageMetadata, totalUsed, fileSizeBytes)
 	}
 	return totalUsed + fileSizeBytes, nil
 }
@@ -197,7 +197,7 @@ func (p *windowsProvider) SampleStorage(ctx context.Context) (ValidUint64, Valid
 	sampledAt := p.nowFunc()
 
 	if len(p.storagePaths) == 0 {
-		return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("storage paths configuration is empty: at least one regular file path must be configured")
+		return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("%w: storage paths configuration is empty: at least one regular file path must be configured", ErrMalformedStorageMetadata)
 	}
 
 	var totalUsed uint64
@@ -208,9 +208,9 @@ func (p *windowsProvider) SampleStorage(ctx context.Context) (ValidUint64, Valid
 		}
 		if !info.Mode().IsRegular() {
 			if info.IsDir() {
-				return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("storage path %s is a directory, which is prohibited", path)
+				return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("%w: storage path %s is a directory, which is prohibited", ErrMalformedStorageMetadata, path)
 			}
-			return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("storage path %s is not a regular file, which is prohibited", path)
+			return ValidUint64{}, ValidFloat64{}, sampledAt, fmt.Errorf("%w: storage path %s is not a regular file, which is prohibited", ErrMalformedStorageMetadata, path)
 		}
 		var accErr error
 		totalUsed, accErr = accumulateStorageSize(totalUsed, info.Size())

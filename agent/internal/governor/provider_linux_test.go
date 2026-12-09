@@ -4,11 +4,16 @@ package governor
 
 import (
 	"context"
+	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"redcyberfox/agent/internal/cgroup"
 )
 
 func TestLinuxProvider_CPU(t *testing.T) {
@@ -41,9 +46,9 @@ func TestLinuxProvider_CPU(t *testing.T) {
 	}
 
 	// 2. Normal sample (50%)
-	// advance time by 10ms, process used 5ms per core
+	// advance time by 10ms, process used 5ms per effective core
 	now = now.Add(10 * time.Millisecond)
-	mockUs += 5000 * int64(prov.numCPU) // 5ms per core = 50%
+	mockUs += int64(math.Round(5000.0 * prov.effectiveCPUs)) // 5ms per effective core = 50%
 
 	cpu, sampledAt, err = prov.SampleCPU(ctx)
 	if err != nil {
@@ -61,7 +66,7 @@ func TestLinuxProvider_CPU(t *testing.T) {
 
 	// 3. Exceed 100% -> Clamped
 	now = now.Add(10 * time.Millisecond)
-	mockUs += 20000 * int64(prov.numCPU) // advanced by 20ms process time in 10ms wall time
+	mockUs += int64(math.Round(20000.0 * prov.effectiveCPUs)) // advanced by 20ms process time per effective core in 10ms wall time
 	cpu, sampledAt, err = prov.SampleCPU(ctx)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -101,7 +106,7 @@ func TestLinuxProvider_CPU(t *testing.T) {
 
 	// 6. Safe baseline recovery on subsequent positive interval
 	now = now.Add(10 * time.Millisecond)
-	mockUs += 5000 * int64(prov.numCPU) // 5ms per core = 50%
+	mockUs += int64(math.Round(5000.0 * prov.effectiveCPUs)) // 5ms per effective core = 50%
 	cpu, sampledAt, err = prov.SampleCPU(ctx)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -122,33 +127,210 @@ func TestNormalizeCPULinux(t *testing.T) {
 		name          string
 		elapsedProcUs int64
 		elapsedWallNs int64
-		numCPU        int
+		effectiveCPUs float64
 		wantVal       float64
 		wantValid     bool
 	}{
-		{"zero elapsed wall", 1000, 0, 2, 0.0, false},
-		{"negative elapsed wall", 1000, -100, 2, 0.0, false},
-		{"normal 50%", 500, 1000000, 1, 50.0, true},
-		{"normal 100%", 1000, 1000000, 1, 100.0, true},
-		{"exceed 100%", 2000, 1000000, 1, 100.0, true},
-		{"negative elapsed proc", -100, 1000000, 1, 0.0, false},
-		{"zero numCPU", 500, 1000000, 0, 0.0, false},
-		{"negative numCPU", 500, 1000000, -1, 0.0, false},
-		{"max safe elapsed proc (boundary)", math.MaxInt64 / 1000, 1000000, 1, 100.0, true},
-		{"overflow boundary plus 1", (math.MaxInt64 / 1000) + 1, 1000000, 1, 0.0, false},
-		{"overflow MaxInt64", math.MaxInt64, 1000000, 1, 0.0, false},
+		{"zero elapsed wall", 1000, 0, 2.0, 0.0, false},
+		{"negative elapsed wall", 1000, -100, 2.0, 0.0, false},
+		{"normal 50%", 500, 1000000, 1.0, 50.0, true},
+		{"normal 100%", 1000, 1000000, 1.0, 100.0, true},
+		{"fractional 1.5 CPUs at 50%", 750, 1000000, 1.5, 50.0, true},
+		{"fractional 1.5 CPUs at 100%", 1500, 1000000, 1.5, 100.0, true},
+		{"fractional 0.5 CPUs at 100%", 500, 1000000, 0.5, 100.0, true},
+		{"tiny valid 0.001 CPUs at 100%", 1, 1000000, 0.001, 100.0, true},
+		{"exceed 100%", 2000, 1000000, 1.0, 100.0, true},
+		{"negative elapsed proc", -100, 1000000, 1.0, 0.0, false},
+		{"zero effectiveCPUs", 500, 1000000, 0.0, 0.0, false},
+		{"negative effectiveCPUs", 500, 1000000, -1.0, 0.0, false},
+		{"NaN effectiveCPUs", 500, 1000000, math.NaN(), 0.0, false},
+		{"Inf effectiveCPUs", 500, 1000000, math.Inf(1), 0.0, false},
+		{"max safe elapsed proc (boundary)", math.MaxInt64 / 1000, 1000000, 1.0, 100.0, true},
+		{"overflow boundary plus 1", (math.MaxInt64 / 1000) + 1, 1000000, 1.0, 0.0, false},
+		{"overflow MaxInt64", math.MaxInt64, 1000000, 1.0, 0.0, false},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			gotVal, gotValid := normalizeCPULinux(tc.elapsedProcUs, tc.elapsedWallNs, tc.numCPU)
+			gotVal, gotValid := normalizeCPULinux(tc.elapsedProcUs, tc.elapsedWallNs, tc.effectiveCPUs)
 			if gotValid != tc.wantValid {
 				t.Errorf("got valid %v, want %v", gotValid, tc.wantValid)
 			}
-			if gotVal != tc.wantVal {
+			if math.Abs(gotVal-tc.wantVal) > 1e-9 {
 				t.Errorf("got val %f, want %f", gotVal, tc.wantVal)
 			}
 		})
+	}
+}
+
+func TestLinuxProvider_EffectiveCPUCapacity_Integration(t *testing.T) {
+	ctx := context.Background()
+
+	runSample := func(t *testing.T, files map[string]string, fallback int, burnSecPerWall float64) (float64, string, float64) {
+		t.Helper()
+		now := time.Unix(1700000000, 0)
+		var warns []string
+		prov, err := newLinuxProviderWithResolver(
+			nil,
+			func() time.Time { return now },
+			func() (cgroup.Resolution, error) {
+				return cgroup.ResolveEffectiveCPUs(cgroup.ResolveOptions{
+					ReadFile: func(p string) ([]byte, error) {
+						v, ok := files[p]
+						if !ok {
+							return nil, fs.ErrNotExist
+						}
+						return []byte(v), nil
+					},
+					FallbackCPUs: fallback,
+				})
+			},
+			func(format string, args ...any) {
+				warns = append(warns, fmt.Sprintf(format, args...))
+			},
+		)
+		if err != nil {
+			t.Fatalf("newLinuxProviderWithResolver error: %v", err)
+		}
+		var mockUs int64 = 10000
+		prov.getrusage = func() (int64, error) { return mockUs, nil }
+
+		if _, _, err := prov.SampleCPU(ctx); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Second)
+		mockUs += int64(math.Round(burnSecPerWall * 1_000_000.0))
+		cpu, _, err := prov.SampleCPU(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cpu.Valid {
+			t.Fatal("expected valid CPU measurement")
+		}
+		return cpu.Value, strings.Join(warns, ";"), prov.effectiveCPUs
+	}
+
+	// Quota-only 2 CPUs with 0-15 cpuset on 16-core host: 1-core burn = 50%, 2-core = 100%
+	pct, warns, eff := runSample(t, map[string]string{
+		"/proc/self/cgroup":                    "0::/\n",
+		"/sys/fs/cgroup/cpu.max":               "200000 100000\n",
+		"/sys/fs/cgroup/cpuset.cpus.effective": "0-15\n",
+	}, 16, 1.0)
+	if warns != "" || eff != 2.0 || math.Abs(pct-50.0) > 0.01 {
+		t.Fatalf("expected eff=2.0 pct=50.0%% no warns, got eff=%v pct=%v warns=%q", eff, pct, warns)
+	}
+
+	// Fractional 1.5 CPUs: 0.75 core burn = 50% (not rounded up to 2!)
+	pct, warns, eff = runSample(t, map[string]string{
+		"/proc/self/cgroup":                    "0::/\n",
+		"/sys/fs/cgroup/cpu.max":               "150000 100000\n",
+		"/sys/fs/cgroup/cpuset.cpus.effective": "0-15\n",
+	}, 16, 0.75)
+	if warns != "" || eff != 1.5 || math.Abs(pct-50.0) > 0.01 {
+		t.Fatalf("expected eff=1.5 pct=50.0%%, got eff=%v pct=%v warns=%q", eff, pct, warns)
+	}
+
+	// Malformed quota logs warning cleanly and falls back safely without treating as unlimited
+	pct, warns, eff = runSample(t, map[string]string{
+		"/proc/self/cgroup":      "0::/\n",
+		"/sys/fs/cgroup/cpu.max": "bad 0\n",
+	}, 4, 2.0)
+	if warns == "" || eff != 4.0 || math.Abs(pct-50.0) > 0.01 {
+		t.Fatalf("expected warning + fallback eff=4.0 pct=50.0%%, got eff=%v pct=%v warns=%q", eff, pct, warns)
+	}
+}
+
+func TestLinuxProvider_DynamicCgroupLimitChange_AndWarnDedup(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1700000000, 0)
+	cpuMaxContent := "200000 100000\n"
+	var warns []string
+
+	prov, err := newLinuxProviderWithResolver(
+		nil,
+		func() time.Time { return now },
+		func() (cgroup.Resolution, error) {
+			return cgroup.ResolveEffectiveCPUs(cgroup.ResolveOptions{
+				ReadFile: func(p string) ([]byte, error) {
+					switch p {
+					case "/proc/self/cgroup":
+						return []byte("0::/\n"), nil
+					case "/sys/fs/cgroup/cpu.max":
+						return []byte(cpuMaxContent), nil
+					case "/sys/fs/cgroup/cpuset.cpus.effective":
+						return []byte("0-15\n"), nil
+					default:
+						return nil, fs.ErrNotExist
+					}
+				},
+				FallbackCPUs: 16,
+				GOMAXPROCS:   2,
+			})
+		},
+		func(format string, args ...any) {
+			warns = append(warns, fmt.Sprintf(format, args...))
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mockUs int64 = 10000
+	prov.getrusage = func() (int64, error) { return mockUs, nil }
+
+	// Baseline sample at 2.0 cores
+	if _, _, err := prov.SampleCPU(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 1-core burn under 2.0 cores = 50%
+	now = now.Add(time.Second)
+	mockUs += 1_000_000
+	cpu, _, err := prov.SampleCPU(ctx)
+	if err != nil || !cpu.Valid || math.Abs(cpu.Value-50.0) > 0.01 {
+		t.Fatalf("expected 50%% at 2.0 cores, got %v (err=%v)", cpu, err)
+	}
+
+	// 2. Runtime quota reduced to 1.0 core -> same 1-core burn = 100%
+	cpuMaxContent = "100000 100000\n"
+	now = now.Add(time.Second)
+	mockUs += 1_000_000
+	cpu, _, err = prov.SampleCPU(ctx)
+	if err != nil || !cpu.Valid || math.Abs(cpu.Value-100.0) > 0.01 {
+		t.Fatalf("expected 100%% after dynamic drop to 1.0 core, got %v (err=%v)", cpu, err)
+	}
+
+	// 3. Runtime quota raised to 4.0 cores -> 1-core burn = 25%
+	cpuMaxContent = "400000 100000\n"
+	now = now.Add(time.Second)
+	mockUs += 1_000_000
+	cpu, _, err = prov.SampleCPU(ctx)
+	if err != nil || !cpu.Valid || math.Abs(cpu.Value-25.0) > 0.01 {
+		t.Fatalf("expected 25%% after dynamic raise to 4.0 cores, got %v (err=%v)", cpu, err)
+	}
+
+	// 4. Malformed cgroup mid-run logs warning ONCE across multiple ticks (not spamming)
+	cpuMaxContent = "corrupt 100000\n"
+	now = now.Add(time.Second)
+	mockUs += 1_000_000
+	cpu, _, err = prov.SampleCPU(ctx)
+	if err != nil || !cpu.Valid || math.Abs(cpu.Value-50.0) > 0.01 {
+		t.Fatalf("expected estimated GOMAXPROCS 2.0 (50%% for 1 core), got %v (err=%v)", cpu, err)
+	}
+	now = now.Add(time.Second)
+	mockUs += 1_000_000
+	_, _, _ = prov.SampleCPU(ctx)
+	if len(warns) != 1 {
+		t.Fatalf("expected exactly 1 deduplicated warning for repeated malformed state, got %d (%v)", len(warns), warns)
+	}
+
+	// 5. Recovering quota clears warning history cleanly
+	cpuMaxContent = "200000 100000\n"
+	now = now.Add(time.Second)
+	mockUs += 1_000_000
+	cpu, _, err = prov.SampleCPU(ctx)
+	if err != nil || !cpu.Valid || math.Abs(cpu.Value-50.0) > 0.01 || prov.lastCPUWarnMsg != "" {
+		t.Fatalf("expected clean recovery at 2.0 cores, got %v (lastWarn=%q, err=%v)", cpu, prov.lastCPUWarnMsg, err)
 	}
 }
 

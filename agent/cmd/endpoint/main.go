@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -147,6 +148,9 @@ func main() {
 	log.Printf("Production detection engine initialized with %d active deterministic rules", len(activeRules))
 	detEngine := detection.NewEngine(db, activeRules)
 
+	var supervisorTrigger atomic.Pointer[func(reason string, urgent bool)]
+	var committedTriggerCounter atomic.Uint64
+
 	// 6. Central Event Ingestion Engine (uses shared production Ingestion Engine)
 	ingestEngine := ingestion.NewEngine(db, ingestion.Config{
 		TenantID: cfg.TenantID,
@@ -159,16 +163,23 @@ func main() {
 				log.Printf("[Detection Warning] Detection evaluation reported FAILED status for committed event %s (errors: %v)", ev.EventID, res.Errors)
 			}
 			fwd.Wakeup()
+			if committedTriggerCounter.Add(1)%governor.DefaultIngestionBatchTriggerInterval == 0 {
+				if fn := supervisorTrigger.Load(); fn != nil && *fn != nil {
+					(*fn)("ingestion_batch", false)
+				}
+			}
 		},
 	})
 
-	// Phase 4.3: Initialize resource governance infrastructure (synchronous, on-demand).
-	// Recurring endpoint background sampling is not enabled.
-	// Storage pressure evaluation remains unresolved pending an authoritative persistence budget policy.
+	// Phase 4.3.4: Resource governance with synchronous startup baseline and Design 3
+	// coalesced runtime supervisor in normal production mode. StorageBudgetBytes remains 0
+	// pending an authoritative owner-approved persistence budget policy; CPU, memory, and
+	// queue dimensions evaluate independently.
 	adaptationMgr := governor.NewAdaptationManager()
 	var coordinator *governor.Coordinator
 	var reporter *resourcereport.Reporter
 	var measureJoin func() error = func() error { return nil }
+	var supervisorStop func() error = func() error { return nil }
 	resourceProvider, err := governor.NewSQLiteResourceProvider(agentDBPath, time.Now)
 	if err != nil {
 		log.Printf("Resource monitoring unavailable: %v", err)
@@ -211,12 +222,12 @@ func main() {
 				// Architecture Boundary & Runtime Distinction:
 				// 1. Collector Adaptation Subsystem: Fully wired and registered (Filesystem, Inventory).
 				//    Collectors safely transition between NORMAL, RESOURCE-SAVER, and EMERGENCY when signaled.
-				// 2. Autonomous Runtime Daemon Enforcement: Inactive during ordinary production operation
-				//    (no background tickers or unscheduled loops; activates only in observational measurement mode via -measure-duration).
-				// 3. Storage Budget Approval Gate: StorageBudgetBytes is strictly 0 to guarantee storage pressure
-				//    evaluation remains blocked until low-spec hardware budgets are formally approved.
-				log.Printf("[Resource Governor] Status: Collector adaptation subsystem wired. Runtime coordinator in on-demand mode (ready=%v evaluated=%v). Storage evaluation gated (StorageBudgetBytes=0, StorageBlocked=%v).",
-					stepRes.Ready, stepRes.Evaluated, stepRes.StorageBlocked)
+				// 2. Runtime Governance: Normal production mode runs the Design 3 coalesced
+				//    supervisor (edge triggers + 30s ceiling); bounded measurement mode runs via -measure-duration.
+				// 3. Storage Budget Approval Gate: StorageBudgetBytes remains 0 so storage
+				//    evaluation stays UNCONFIGURED while CPU, memory, and queue evaluate independently.
+				log.Printf("[Resource Governor] Status: Collector adaptation subsystem wired. Startup step (ready=%v evaluated=%v storageState=%s). Normal mode uses Design 3 coalesced supervisor (StorageBudgetBytes=0).",
+					stepRes.Ready, stepRes.Evaluated, stepRes.StorageState)
 
 				// Measurement Runner (bounded observational mode)
 				if *measureDuration > 0 || *measureReport != "" {
@@ -264,6 +275,38 @@ func main() {
 							measureErr = runErr
 						}
 					}()
+				} else {
+					runtimeSigsFn := func() governor.RuntimeSignals {
+						return governor.RuntimeSignals{
+							QueueDepth:        eventQ.Depth(),
+							QueueCapacity:     eventQ.Capacity(),
+							QueueOldestAgeSec: eventQ.OldestEventAge(),
+							NetworkState:      fwd.NetworkState(),
+						}
+					}
+					sup, supErr := governor.NewSupervisor(coordinator, governor.SupervisorConfig{
+						RuntimeSignalsFunc: runtimeSigsFn,
+					})
+					if supErr != nil {
+						log.Printf("Resource governor supervisor unavailable: %v", supErr)
+					} else if startErr := sup.Start(ctx); startErr != nil {
+						log.Printf("Resource governor supervisor start failed: %v", startErr)
+					} else {
+						triggerFn := sup.TryTrigger
+						supervisorTrigger.Store(&triggerFn)
+						eventQ.SetPressureHook(func(urgent bool) {
+							sup.TryTrigger("queue_edge", urgent)
+						})
+						fwd.SetNetworkStateHook(func(st governor.NetworkState) {
+							sup.TryTrigger("network_transition_"+string(st), st == governor.NetworkOffline)
+						})
+						supervisorStop = func() error {
+							eventQ.SetPressureHook(nil)
+							fwd.SetNetworkStateHook(nil)
+							supervisorTrigger.Store(nil)
+							return sup.Stop()
+						}
+					}
 				}
 			}
 		}
@@ -354,13 +397,14 @@ func main() {
 	}
 
 	shutdownErr := resourcereport.ExecuteShutdown(resourcereport.ShutdownParams{
-		Context:       ctx,
-		ShutdownCoord: shutdownCoord,
-		Collectors:    collectors,
-		EventQueue:    eventQ,
-		IngestWait:    &ingestWg,
-		Forwarder:     fwd,
-		MeasureJoin:   measureJoin,
+		Context:        ctx,
+		ShutdownCoord:  shutdownCoord,
+		Collectors:     collectors,
+		EventQueue:     eventQ,
+		IngestWait:     &ingestWg,
+		Forwarder:      fwd,
+		MeasureJoin:    measureJoin,
+		SupervisorStop: supervisorStop,
 		PreStorageCloseFlush: func(flushCtx context.Context) error {
 			c, cancelFlush := context.WithTimeout(flushCtx, 5*time.Second)
 			defer cancelFlush()

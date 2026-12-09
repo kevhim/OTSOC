@@ -6,10 +6,13 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"redcyberfox/agent/internal/cgroup"
 )
 
 var (
 	ErrMissingStorageBudget = errors.New("storage budget is unconfigured or unresolved")
+	ErrUnavailableStorage   = errors.New("storage footprint measurement unavailable")
 	ErrInvalidQueueCapacity = errors.New("queue capacity must be greater than zero")
 	ErrQueueDepthExceedsCap = errors.New("queue depth cannot exceed capacity")
 	ErrUnavailableRSS       = errors.New("process memory RSS measurement unavailable")
@@ -33,12 +36,19 @@ type RuntimeSignals struct {
 
 // StepResult represents the outcome of a deterministic coordination step.
 type StepResult struct {
-	Ready          bool              // false if initial baseline is still being established
-	Evaluated      bool              // true if governor.Evaluate was invoked
-	Signals        ResourceSignals   // constructed signals fed to governor
-	GovernorState  HostResourceState // state after evaluation
-	StorageBlocked bool              // true if storage pressure calculation was blocked
-	Error          error             // explicit error encountered during integration
+	Ready               bool                      // false if initial baseline is still being established
+	Evaluated           bool                      // true if governor evaluation was invoked
+	Signals             ResourceSignals           // constructed signals snapshot
+	GovernorState       HostResourceState         // state after evaluation
+	StorageBlocked      bool                      // true if storage pressure could not be evaluated
+	StorageState        StorageEvaluationState    // classification of storage readiness
+	StorageEvaluated    bool                      // true if storage dimension was evaluated
+	CPUConfidence       cgroup.CapacityConfidence // denominator confidence for Linux cgroup CPU resolution
+	CPUAuthoritative    bool                      // true only when CPU denominator is authoritative/known
+	CPUCapacityCores    float64                   // effective CPU denominator cores if known/estimated/unknown
+	CPUCapacitySource   string                    // provenance source of resolved CPU denominator
+	EvaluatedDimensions DimensionEvalSummary      // per-dimension evaluation summary
+	Error               error                     // explicit error encountered during integration
 }
 
 // Coordinator deterministically wires OS telemetry, runtime queue state, and
@@ -141,6 +151,8 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 	var cpuMetric ValidFloat64
 	var cpuVal float64 = math.NaN()
 	var cpuWarmup bool
+	var cpuFailSafe bool
+	var cpuEvaluated bool
 
 	if cpuErr != nil {
 		// If SampleCPU returns an error, CPU metric must be unavailable regardless of Valid flag or value.
@@ -148,6 +160,9 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 		// Do not mark initialization complete merely because a failed call returned an invalid measurement.
 		cpuMetric = ValidFloat64{Valid: false}
 		cpuVal = math.NaN()
+		if c.cpuInitDone {
+			cpuFailSafe = true
+		}
 		stepErr = errors.Join(stepErr, cpuErr)
 	} else if !c.cpuInitDone {
 		// Only treat the initial unavailable, error-free CPU sample as expected baseline establishment.
@@ -156,23 +171,48 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 			cpuWarmup = true
 			cpuMetric = ValidFloat64{Valid: false}
 			cpuVal = math.NaN()
+		} else if math.IsNaN(rawCPU.Value) || math.IsInf(rawCPU.Value, 0) || rawCPU.Value < 0 {
+			c.cpuInitDone = true
+			cpuMetric = ValidFloat64{Valid: false}
+			cpuVal = math.NaN()
+			stepErr = errors.Join(stepErr, errors.New("invalid non-finite or negative initial CPU measurement"))
 		} else {
 			// Provider was already primed with baseline error-free
 			c.cpuInitDone = true
 			cpuMetric = rawCPU
 			cpuVal = rawCPU.Value
+			cpuEvaluated = true
 		}
 	} else {
 		// Already initialized: subsequent sample
-		if rawCPU.Valid {
-			cpuMetric = rawCPU
-			cpuVal = rawCPU.Value
-		} else {
+		if !rawCPU.Valid {
 			// Genuine subsequent failure (e.g. invalid measurement)
 			cpuMetric = ValidFloat64{Valid: false}
 			cpuVal = math.NaN()
+			cpuFailSafe = true
+			stepErr = errors.Join(stepErr, errors.New("CPU measurement became unavailable after initialization"))
+		} else if math.IsNaN(rawCPU.Value) || math.IsInf(rawCPU.Value, 0) || rawCPU.Value < 0 {
+			cpuMetric = ValidFloat64{Valid: false}
+			cpuVal = math.NaN()
+			stepErr = errors.Join(stepErr, errors.New("invalid non-finite or negative CPU measurement ignored"))
+		} else {
+			cpuMetric = rawCPU
+			cpuVal = rawCPU.Value
+			cpuEvaluated = true
 		}
 	}
+
+	cpuCap := CPUCapacityMetadata{Confidence: cgroup.CapacityKnown}
+	if capProv, ok := c.provider.(CPUCapacityProvider); ok {
+		cpuCap = capProv.LastCPUCapacity()
+		if cpuCap.Confidence == "" {
+			cpuCap.Confidence = cgroup.CapacityUnknown
+		}
+	}
+	result.CPUConfidence = cpuCap.Confidence
+	result.CPUAuthoritative = cpuCap.Confidence == cgroup.CapacityKnown
+	result.CPUCapacityCores = cpuCap.EffectiveCores
+	result.CPUCapacitySource = cpuCap.Source
 
 	// 3. Resolve Memory RSS measurement validity (Requirement 1 & 2)
 	var memMetric ValidUint64
@@ -194,9 +234,11 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 		memVal = rawMem.Value
 	}
 
-	// 4. Resolve Storage measurement validity (Requirement 1 & 2)
+	// 4. Resolve Storage measurement validity & 4-state StorageBlocked classification (Design 3)
 	var storageMetricUsed ValidUint64
 	var storageMetricWrite ValidFloat64
+	var storageVal float64 = math.NaN()
+	var storageBlockRecovery bool
 
 	if storageErr != nil {
 		// If SampleStorage returns an error, both storage-used and write-I/O-rate metrics must be unavailable.
@@ -208,16 +250,52 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 		storageMetricWrite = rawWriteBytesSec
 	}
 
-	// Calculate Storage Pressure using resolved storage metric (Requirement 3: detect unconfigured budget)
-	var storageVal float64 = math.NaN()
 	storagePressure, spErr := CalculateStoragePressure(storageMetricUsed, c.config.StorageBudgetBytes)
-	if spErr != nil {
+	switch {
+	case c.config.StorageBudgetBytes == 0:
 		result.StorageBlocked = true
-		stepErr = errors.Join(stepErr, spErr)
-	} else if storagePressure.Valid {
-		storageVal = storagePressure.Value
-	} else {
+		result.StorageState = StorageStateUnconfigured
+		result.StorageEvaluated = false
+		storageBlockRecovery = false
 		storageVal = math.NaN()
+		if spErr != nil {
+			stepErr = errors.Join(stepErr, spErr)
+		} else {
+			stepErr = errors.Join(stepErr, ErrMissingStorageBudget)
+		}
+	case storageErr != nil && errors.Is(storageErr, ErrMalformedStorageMetadata):
+		result.StorageBlocked = true
+		result.StorageState = StorageStateMalformed
+		result.StorageEvaluated = false
+		storageBlockRecovery = true
+		storageVal = math.NaN()
+	case storageErr != nil:
+		result.StorageBlocked = true
+		result.StorageState = StorageStateMeasurementError
+		result.StorageEvaluated = false
+		storageBlockRecovery = true
+		storageVal = math.NaN()
+	case !storageMetricUsed.Valid || spErr != nil || !storagePressure.Valid || math.IsNaN(storagePressure.Value) || math.IsInf(storagePressure.Value, 0) || storagePressure.Value < 0:
+		result.StorageBlocked = true
+		result.StorageEvaluated = false
+		storageBlockRecovery = true
+		storageVal = math.NaN()
+		if storagePressure.Valid && (math.IsNaN(storagePressure.Value) || math.IsInf(storagePressure.Value, 0) || storagePressure.Value < 0) {
+			result.StorageState = StorageStateMalformed
+			stepErr = errors.Join(stepErr, ErrMalformedStorageMetadata)
+		} else {
+			result.StorageState = StorageStateUnavailable
+			if spErr != nil {
+				stepErr = errors.Join(stepErr, spErr)
+			} else {
+				stepErr = errors.Join(stepErr, ErrUnavailableStorage)
+			}
+		}
+	default:
+		result.StorageBlocked = false
+		result.StorageState = StorageStateHealthyEvaluated
+		result.StorageEvaluated = true
+		storageVal = storagePressure.Value
 	}
 
 	// 5. Resolve Queue signals and calculate saturation
@@ -226,12 +304,14 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 	queueAgeMetric := runtimeSigs.QueueOldestAgeSec
 
 	var queueVal float64 = math.NaN()
+	var queueEvaluated bool
 	queueSat, qErr := CalculateQueueSaturation(queueDepthMetric, queueCapMetric)
 	if qErr != nil {
 		queueVal = math.NaN()
 		stepErr = errors.Join(stepErr, qErr)
-	} else if queueSat.Valid {
+	} else if queueSat.Valid && !math.IsNaN(queueSat.Value) && !math.IsInf(queueSat.Value, 0) && queueSat.Value >= 0 && queueSat.Value <= 1 {
 		queueVal = queueSat.Value
+		queueEvaluated = true
 	} else {
 		queueVal = math.NaN()
 	}
@@ -241,6 +321,7 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 		if err := c.metrics.UpdateCPU(cpuMetric); err != nil {
 			stepErr = errors.Join(stepErr, err)
 		}
+		c.metrics.UpdateCPUCapacity(cpuCap)
 		c.metrics.UpdateMemory(memMetric)
 		if err := c.metrics.UpdateDisk(storageMetricUsed, storageMetricWrite); err != nil {
 			stepErr = errors.Join(stepErr, err)
@@ -273,11 +354,10 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 	}
 
 	// Determine readiness and evaluation:
-	// - cpuWarmup: not ready, do not evaluate
+	// - cpuWarmup: not ready, wait for first baseline sample
 	// - !c.cpuInitDone (CPU API failed during init): not ready, do not evaluate
-	// - memInvalid: not ready, do not evaluate (do not evaluate with fabricated 0 RSS)
-	// - result.StorageBlocked: do not evaluate while storage budget is unresolved
-	if cpuWarmup || !c.cpuInitDone || memInvalid {
+	// - memInvalid: not ready, do not evaluate with fabricated 0 RSS (unless CPU failed post-init)
+	if !cpuFailSafe && (cpuWarmup || !c.cpuInitDone || memInvalid) {
 		result.Ready = false
 		result.Evaluated = false
 		return result, stepErr
@@ -285,15 +365,34 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 
 	result.Ready = true
 
-	// If storage budget is unconfigured/blocked, step must be marked not evaluated
-	if result.StorageBlocked {
-		result.Evaluated = false
-		return result, stepErr
+	// Design 3: evaluate CPU, Memory, Queue independently even when StorageBlocked is true
+	// (Unconfigured / Unavailable / Malformed / MeasurementError), never converting
+	// missing storage into zero or NaN emergency conditions.
+	dims := DimensionSignals{
+		CPUEvaluated:         cpuEvaluated,
+		CPUFailSafeEmergency: cpuFailSafe,
+		CPUFailReason:        "CPU measurement failed after initialization",
+		CPUUtilization:       cpuVal,
+		CPUConfidence:        cpuCap.Confidence,
+		MemoryEvaluated:      !memInvalid,
+		MemoryRSSBytes:       memVal,
+		StorageEvaluated:     result.StorageEvaluated,
+		StoragePressure:      storageVal,
+		StorageBlockRecovery: storageBlockRecovery,
+		QueueEvaluated:       queueEvaluated,
+		QueueSaturation:      queueVal,
+		NetworkState:         netState,
+		SummarySignals:       signals,
+	}
+	result.EvaluatedDimensions = DimensionEvalSummary{
+		CPU:     cpuEvaluated || cpuFailSafe,
+		Memory:  !memInvalid,
+		Queue:   queueEvaluated,
+		Storage: result.StorageEvaluated,
 	}
 
-	// Evaluate governor
 	if c.governor != nil {
-		c.governor.Evaluate(signals)
+		c.governor.EvaluateDimensions(dims)
 		result.Evaluated = true
 		result.GovernorState = c.governor.CurrentState()
 	}

@@ -4,7 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"time"
+
+	"redcyberfox/agent/internal/cgroup"
 )
 
 // Transition represents an observable state transition.
@@ -18,9 +21,57 @@ type Transition struct {
 
 type NowFunc func() time.Time
 
+// StorageEvaluationState classifies the current storage dimension readiness.
+type StorageEvaluationState string
+
+const (
+	StorageStateHealthyEvaluated StorageEvaluationState = "HEALTHY_EVALUATED"
+	StorageStateUnconfigured     StorageEvaluationState = "UNCONFIGURED"
+	StorageStateUnavailable      StorageEvaluationState = "UNAVAILABLE"
+	StorageStateMalformed        StorageEvaluationState = "MALFORMED_METADATA"
+	StorageStateMeasurementError StorageEvaluationState = "MEASUREMENT_ERROR"
+)
+
+// DimensionEvalSummary reports which resource dimensions were evaluated during a step.
+type DimensionEvalSummary struct {
+	CPU     bool
+	Memory  bool
+	Queue   bool
+	Storage bool
+}
+
+// DimensionSignals carries per-dimension inputs so CPU, Memory, Queue, and Storage
+// can be evaluated independently when another dimension (such as unconfigured storage)
+// is unavailable or unconfigured.
+type DimensionSignals struct {
+	CPUEvaluated         bool
+	CPUFailSafeEmergency bool
+	CPUFailReason        string
+	CPUUtilization       float64
+	CPUConfidence        cgroup.CapacityConfidence
+
+	MemoryEvaluated bool
+	MemoryRSSBytes  uint64
+
+	StorageEvaluated     bool
+	StoragePressure      float64
+	StorageBlockRecovery bool
+
+	QueueEvaluated  bool
+	QueueSaturation float64
+
+	NetworkState   NetworkState
+	SummarySignals ResourceSignals
+}
+
 type Governor struct {
+	mu                sync.RWMutex
 	config            Config
 	currentState      HostResourceState
+	lastCPUState      HostResourceState
+	lastMemState      HostResourceState
+	lastStorageState  HostResourceState
+	lastQueueState    HostResourceState
 	recoveryStartTime time.Time
 	nowFunc           NowFunc
 
@@ -37,10 +88,14 @@ func NewGovernor(cfg Config, now NowFunc, onTransition func(Transition)) (*Gover
 		now = time.Now
 	}
 	return &Governor{
-		config:       cfg,
-		currentState: StateNormal,
-		nowFunc:      now,
-		onTransition: onTransition,
+		config:           cfg,
+		currentState:     StateNormal,
+		lastCPUState:     StateNormal,
+		lastMemState:     StateNormal,
+		lastStorageState: StateNormal,
+		lastQueueState:   StateNormal,
+		nowFunc:          now,
+		onTransition:     onTransition,
 	}, nil
 }
 
@@ -90,29 +145,188 @@ func validateConfig(c Config) error {
 
 // CurrentState returns the current evaluated host resource state.
 func (g *Governor) CurrentState() HostResourceState {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
 	return g.currentState
 }
 
 // Evaluate takes fresh resource signals, updates internal state, and optionally emits transitions.
 func (g *Governor) Evaluate(signals ResourceSignals) {
+	g.mu.Lock()
 	targetState, reason := g.computeTargetState(signals)
-	now := g.nowFunc()
+	tr, cb := g.applyTargetStateLocked(targetState, reason, g.nowFunc(), signals)
+	g.mu.Unlock()
 
+	if tr != nil && cb != nil {
+		cb(*tr)
+	}
+}
+
+// EvaluateDimensions evaluates each resource dimension independently using valid
+// telemetry while preventing unavailable/unconfigured/malformed dimensions from
+// disabling healthy dimensions or manufacturing NaN false emergencies.
+func (g *Governor) EvaluateDimensions(dims DimensionSignals) {
+	g.mu.Lock()
+	targetState, reason := g.computeDimensionTargetState(dims)
+	tr, cb := g.applyTargetStateLocked(targetState, reason, g.nowFunc(), dims.SummarySignals)
+	g.mu.Unlock()
+
+	if tr != nil && cb != nil {
+		cb(*tr)
+	}
+}
+
+func normalizeDimState(s HostResourceState) HostResourceState {
+	if s == "" {
+		return StateNormal
+	}
+	return s
+}
+
+func (g *Governor) applyTargetStateLocked(targetState HostResourceState, reason string, now time.Time, signals ResourceSignals) (*Transition, func(Transition)) {
 	if stateSeverity(targetState) > stateSeverity(g.currentState) {
 		// Immediate transition upwards
-		g.transition(targetState, reason, now, signals)
+		return g.transitionLocked(targetState, reason, now, signals)
 	} else if stateSeverity(targetState) < stateSeverity(g.currentState) {
 		// Attempting to recover downwards
 		if g.recoveryStartTime.IsZero() {
 			g.recoveryStartTime = now
 		} else if now.Sub(g.recoveryStartTime) >= g.config.RecoveryDuration {
 			// Recovery condition met
-			g.transition(targetState, "Recovery duration met: "+reason, now, signals)
+			return g.transitionLocked(targetState, "Recovery duration met: "+reason, now, signals)
 		}
 	} else {
 		// State is stable
 		g.recoveryStartTime = time.Time{} // Reset recovery timer if we bump back up to current
 	}
+	return nil, nil
+}
+
+func (g *Governor) computeDimensionTargetState(dims DimensionSignals) (HostResourceState, string) {
+	prevCPU := normalizeDimState(g.lastCPUState)
+	prevMem := normalizeDimState(g.lastMemState)
+	prevStorage := normalizeDimState(g.lastStorageState)
+	prevQueue := normalizeDimState(g.lastQueueState)
+
+	cpuState, cpuReason := StateNormal, "Healthy"
+	if dims.CPUFailSafeEmergency {
+		cpuState = StateEmergency
+		if dims.CPUFailReason != "" {
+			cpuReason = dims.CPUFailReason
+		} else {
+			cpuReason = "CPU sampling failure fail-safe"
+		}
+		g.lastCPUState = cpuState
+	} else if dims.CPUEvaluated {
+		if math.IsNaN(dims.CPUUtilization) || math.IsInf(dims.CPUUtilization, 0) || dims.CPUUtilization < 0 {
+			cpuState = prevCPU
+			cpuReason = "CPU held (invalid non-finite sample ignored)"
+		} else {
+			evalState, evalReason := evalFloat64(
+				dims.CPUUtilization,
+				g.config.CPUSaverThreshold,
+				g.config.CPUEmergencyThreshold,
+				g.config.CPURecoveryMargin,
+				prevCPU,
+				"CPU",
+			)
+			if dims.CPUConfidence == cgroup.CapacityUnknown && stateSeverity(evalState) < stateSeverity(prevCPU) {
+				cpuState = prevCPU
+				cpuReason = "CPU recovery held (unknown denominator confidence)"
+			} else {
+				cpuState = evalState
+				cpuReason = evalReason
+				g.lastCPUState = cpuState
+			}
+		}
+	} else {
+		cpuState = prevCPU
+		cpuReason = "CPU held (sample unavailable)"
+	}
+
+	memState, memReason := StateNormal, "Healthy"
+	if dims.MemoryEvaluated {
+		memState, memReason = evalUint64(
+			dims.MemoryRSSBytes,
+			g.config.MemorySaverBytes,
+			g.config.MemoryEmergencyBytes,
+			g.config.MemoryRecoveryMarginBytes,
+			prevMem,
+			"Memory",
+		)
+		g.lastMemState = memState
+	} else {
+		memState = prevMem
+		memReason = "Memory held (RSS unavailable)"
+	}
+
+	storageState, storageReason := StateNormal, "Healthy"
+	if dims.StorageEvaluated {
+		if math.IsNaN(dims.StoragePressure) || math.IsInf(dims.StoragePressure, 0) || dims.StoragePressure < 0 {
+			storageState = prevStorage
+			storageReason = "Storage held (invalid non-finite ratio ignored)"
+		} else {
+			clamped := dims.StoragePressure
+			if clamped > 1.0 {
+				clamped = 1.0
+			}
+			storageState, storageReason = evalFloat64(
+				clamped,
+				g.config.StorageSaverRatio,
+				g.config.StorageEmergencyRatio,
+				g.config.StorageRecoveryMarginRatio,
+				prevStorage,
+				"Storage",
+			)
+			g.lastStorageState = storageState
+		}
+	} else if dims.StorageBlockRecovery {
+		storageState = prevStorage
+		storageReason = "Storage recovery held (measurement unavailable/malformed/error)"
+	} else {
+		g.lastStorageState = StateNormal
+	}
+
+	queueState, queueReason := StateNormal, "Healthy"
+	if dims.QueueEvaluated {
+		if math.IsNaN(dims.QueueSaturation) || math.IsInf(dims.QueueSaturation, 0) || dims.QueueSaturation < 0 || dims.QueueSaturation > 1.0 {
+			queueState = prevQueue
+			queueReason = "Queue held (invalid saturation ignored)"
+		} else {
+			queueState, queueReason = evalFloat64(
+				dims.QueueSaturation,
+				g.config.QueueSaverRatio,
+				g.config.QueueEmergencyRatio,
+				g.config.QueueRecoveryMarginRatio,
+				prevQueue,
+				"Queue",
+			)
+			g.lastQueueState = queueState
+		}
+	} else {
+		queueState = prevQueue
+		queueReason = "Queue held (saturation unavailable)"
+	}
+
+	states := []struct {
+		s HostResourceState
+		r string
+	}{
+		{cpuState, cpuReason},
+		{memState, memReason},
+		{storageState, storageReason},
+		{queueState, queueReason},
+	}
+
+	maxState := StateNormal
+	maxReason := "Healthy"
+	for _, st := range states {
+		if stateSeverity(st.s) > stateSeverity(maxState) {
+			maxState = st.s
+			maxReason = st.r
+		}
+	}
+	return maxState, maxReason
 }
 
 func stateSeverity(s HostResourceState) int {
@@ -127,20 +341,22 @@ func stateSeverity(s HostResourceState) int {
 	return -1
 }
 
-func (g *Governor) transition(newState HostResourceState, reason string, now time.Time, sigs ResourceSignals) {
+func (g *Governor) transitionLocked(newState HostResourceState, reason string, now time.Time, sigs ResourceSignals) (*Transition, func(Transition)) {
 	prev := g.currentState
 	g.currentState = newState
 	g.recoveryStartTime = time.Time{} // reset
 
-	if g.onTransition != nil {
-		g.onTransition(Transition{
-			PreviousState: prev,
-			NewState:      newState,
-			Reason:        reason,
-			ObservedAt:    now,
-			Signals:       sigs,
-		})
+	if g.onTransition == nil {
+		return nil, nil
 	}
+	tr := Transition{
+		PreviousState: prev,
+		NewState:      newState,
+		Reason:        reason,
+		ObservedAt:    now,
+		Signals:       sigs,
+	}
+	return &tr, g.onTransition
 }
 
 func validateSignals(s ResourceSignals) error {
@@ -166,6 +382,10 @@ func (g *Governor) computeTargetState(signals ResourceSignals) (HostResourceStat
 	memState, memReason := evalUint64(signals.MemoryRSSBytes, g.config.MemorySaverBytes, g.config.MemoryEmergencyBytes, g.config.MemoryRecoveryMarginBytes, g.currentState, "Memory")
 	storageState, storageReason := evalFloat64(signals.StoragePressure, g.config.StorageSaverRatio, g.config.StorageEmergencyRatio, g.config.StorageRecoveryMarginRatio, g.currentState, "Storage")
 	queueState, queueReason := evalFloat64(signals.QueueSaturation, g.config.QueueSaverRatio, g.config.QueueEmergencyRatio, g.config.QueueRecoveryMarginRatio, g.currentState, "Queue")
+	g.lastCPUState = cpuState
+	g.lastMemState = memState
+	g.lastStorageState = storageState
+	g.lastQueueState = queueState
 
 	// Find highest severity state among all signals
 	states := []struct {
