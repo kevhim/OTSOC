@@ -23,6 +23,17 @@ import (
 	"redcyberfox/pkg/events"
 )
 
+type sqlQueryRunner interface {
+	ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...interface{}) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...interface{}) *sql.Row
+}
+
+type sqlRunner interface {
+	sqlQueryRunner
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+}
+
 var (
 	ErrStoreFailedBeforeCommit = errors.New("store definitely failed before commit")
 	ErrStoreUncertain          = errors.New("store commit result uncertain")
@@ -36,8 +47,10 @@ type SQLiteStorage struct {
 
 	deviceID           string
 	streamGenerationID string
+	genMu              sync.Mutex
 
-	mu sync.Mutex
+	mu      sync.Mutex
+	clockMu sync.Mutex
 
 	clock func() time.Time
 
@@ -46,10 +59,19 @@ type SQLiteStorage struct {
 	sequenceBounds  SequenceLedgerBounds
 	statusRetention ProtectedStatusRetentionConfig
 
+	groupWriterCfg GroupWriterConfig
+	writerSwitchMu sync.Mutex
+	writerMu       sync.RWMutex
+	writer         *SQLiteGroupWriter
+	lastWriterDiag *GroupWriterDiagnostics
+
 	maintenanceCancel context.CancelFunc
 	maintenanceWg     sync.WaitGroup
 
 	testFaultInjectCommit                  func() error                 // unexported test hook
+	testFaultInjectWriterTxCommit          func() error                 // unexported test hook
+	testFaultInjectWriterAfterCommit       func() error                 // unexported test hook
+	testFaultInjectWriterBeforeCommit      func() error                 // unexported test hook
 	testFaultInjectRejectedCommit          func() error                 // unexported test hook
 	testPostCommitRejectedErr              func() error                 // unexported test hook
 	testFreeSpaceFn                        func(string) (uint64, error) // unexported test hook
@@ -65,11 +87,20 @@ type SQLiteStorage struct {
 
 func NewSQLiteStorage(dbPath, identityPath string, quotaBytes int64) *SQLiteStorage {
 	return &SQLiteStorage{
-		dbPath:        dbPath,
-		identityPath:  identityPath,
-		quotaBytes:    quotaBytes,
-		healthTracker: newStorageHealthTracker(),
+		dbPath:         dbPath,
+		identityPath:   identityPath,
+		quotaBytes:     quotaBytes,
+		healthTracker:  newStorageHealthTracker(),
+		groupWriterCfg: DefaultGroupWriterConfig(),
 	}
+}
+
+// NewSQLiteStorageWithGroupWriter constructs a SQLiteStorage with explicit GroupWriterConfig.
+// Production batching remains inactive unless cfg.Enabled is explicitly set true.
+func NewSQLiteStorageWithGroupWriter(dbPath, identityPath string, quotaBytes int64, cfg GroupWriterConfig) *SQLiteStorage {
+	s := NewSQLiteStorage(dbPath, identityPath, quotaBytes)
+	s.groupWriterCfg = cfg.normalized()
+	return s
 }
 
 // SetHealthNotifier attaches a non-blocking health notifier for storage transitions.
@@ -114,6 +145,10 @@ func (s *SQLiteStorage) FlushHealthSignals() {
 // CheckPressureRecovery re-evaluates physical storage footprint against quota outside any incoming write
 // and transitions degraded pressure states back to NORMAL/RECOVERED if usage fell below 90% target.
 func (s *SQLiteStorage) CheckPressureRecovery(ctx context.Context) error {
+	if w := s.activeWriter(); w != nil {
+		return w.checkPressureRecovery(ctx)
+	}
+
 	var pendingSignals []health.Signal
 	defer func() {
 		if s.healthTracker != nil && len(pendingSignals) > 0 {
@@ -129,6 +164,131 @@ func (s *SQLiteStorage) CheckPressureRecovery(ctx context.Context) error {
 	sigs, err := s.enforceQuotaLocked(ctx, "INFO", 0)
 	pendingSignals = append(pendingSignals, sigs...)
 	return err
+}
+
+func (s *SQLiteStorage) activeWriter() *SQLiteGroupWriter {
+	s.writerMu.RLock()
+	w := s.writer
+	s.writerMu.RUnlock()
+	if w == nil || w.isClosed() {
+		return nil
+	}
+	return w
+}
+
+func (s *SQLiteStorage) currentStreamGenerationID() string {
+	s.genMu.Lock()
+	id := s.streamGenerationID
+	s.genMu.Unlock()
+	return id
+}
+
+func (s *SQLiteStorage) setStreamGenerationID(id string) {
+	s.genMu.Lock()
+	s.streamGenerationID = id
+	s.genMu.Unlock()
+}
+
+// SetGroupWriterConfig configures SQLiteGroupWriter before Init is invoked.
+func (s *SQLiteStorage) SetGroupWriterConfig(cfg GroupWriterConfig) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db != nil {
+		return errors.New("SetGroupWriterConfig cannot be called after Init; use SetGroupWriterEnabled")
+	}
+	s.groupWriterCfg = cfg.normalized()
+	return nil
+}
+
+// SetGroupWriterEnabled enables or safely rolls back SQLiteGroupWriter at runtime without schema changes
+// or corruption of queued/in-flight operations.
+func (s *SQLiteStorage) SetGroupWriterEnabled(ctx context.Context, enabled bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.writerSwitchMu.Lock()
+	defer s.writerSwitchMu.Unlock()
+
+	if !enabled {
+		s.mu.Lock()
+		s.writerMu.Lock()
+		w := s.writer
+		if w != nil {
+			w.rollbackClosing.Store(true)
+			s.writer = nil
+		}
+		s.writerMu.Unlock()
+		if w == nil {
+			s.groupWriterCfg.Enabled = false
+			s.mu.Unlock()
+			return nil
+		}
+		err := w.close(ctx)
+		diag := w.diagnostics()
+		s.writerMu.Lock()
+		s.lastWriterDiag = &diag
+		s.writerMu.Unlock()
+		s.groupWriterCfg.Enabled = false
+		s.mu.Unlock()
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		s.groupWriterCfg.Enabled = true
+		return nil
+	}
+	if s.activeWriter() != nil {
+		return nil
+	}
+	s.groupWriterCfg.Enabled = true
+	return s.startGroupWriterLocked(ctx)
+}
+
+// WriterEnabled reports whether SQLiteGroupWriter is actively serving mutations.
+func (s *SQLiteStorage) WriterEnabled() bool {
+	return s.activeWriter() != nil
+}
+
+// WriterMode returns WriterModeSQLiteGroupWriter when active or WriterModeDisabledLegacySync when disabled.
+func (s *SQLiteStorage) WriterMode() string {
+	if s.activeWriter() != nil {
+		return WriterModeSQLiteGroupWriter
+	}
+	return WriterModeDisabledLegacySync
+}
+
+// WriterDiagnostics returns live or final shutdown diagnostics for SQLiteGroupWriter.
+func (s *SQLiteStorage) WriterDiagnostics() GroupWriterDiagnostics {
+	s.writerMu.RLock()
+	w := s.writer
+	last := s.lastWriterDiag
+	s.writerMu.RUnlock()
+	if w != nil {
+		return w.diagnostics()
+	}
+	if last != nil {
+		d := *last
+		d.Mode = WriterModeDisabledLegacySync
+		d.Active = false
+		return d
+	}
+	s.mu.Lock()
+	norm := s.groupWriterCfg.normalized()
+	s.mu.Unlock()
+	return GroupWriterDiagnostics{
+		Mode:                  WriterModeDisabledLegacySync,
+		Enabled:               norm.Enabled,
+		Active:                false,
+		QueueCap:              norm.QueueCap,
+		MaxBatchSize:          norm.MaxBatchSize,
+		LingerMS:              norm.Linger.Milliseconds(),
+		MaxAccumulationWaitMS: norm.MaxAccumulationWait.Milliseconds(),
+	}
 }
 
 // MigrationStatusSnapshot returns the recorded auto_vacuum migration and preflight status.
@@ -186,6 +346,14 @@ func (s *SQLiteStorage) Init(ctx context.Context) error {
 		return s.degradeStorage(fmt.Errorf("failed to inspect auto_vacuum: %w", err))
 	}
 
+	// Configure page_size on new empty databases before table creation / auto_vacuum when opted in.
+	if pageCount == 0 && s.groupWriterCfg.Enabled && s.groupWriterCfg.PageSize > 0 {
+		if _, err := db.ExecContext(ctx, fmt.Sprintf("PRAGMA page_size = %d;", s.groupWriterCfg.PageSize)); err != nil {
+			db.Close()
+			return s.degradeStorage(fmt.Errorf("failed to configure page_size: %w", err))
+		}
+	}
+
 	// Set incremental auto_vacuum on empty databases before table creation.
 	if pageCount == 0 && autoVac != 2 {
 		if _, err := db.ExecContext(ctx, "PRAGMA auto_vacuum = INCREMENTAL;"); err != nil {
@@ -199,6 +367,17 @@ func (s *SQLiteStorage) Init(ctx context.Context) error {
 		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA temp_store = MEMORY;",
 		"PRAGMA busy_timeout = 5000;",
+	}
+	if s.groupWriterCfg.Enabled {
+		var effPageSize int64
+		if err := db.QueryRowContext(ctx, "PRAGMA page_size;").Scan(&effPageSize); err != nil || effPageSize <= 0 {
+			effPageSize = 4096
+		}
+		ckpt := s.effectiveWALAutoCheckpoint(effPageSize)
+		pragmas = append(pragmas,
+			"PRAGMA cache_size = -8000;",
+			fmt.Sprintf("PRAGMA wal_autocheckpoint = %d;", ckpt),
+		)
 	}
 	for _, p := range pragmas {
 		if _, err := db.ExecContext(ctx, p); err != nil {
@@ -450,6 +629,14 @@ DROP INDEX IF EXISTS idx_detection_scan_status_lookup;
 	// F01 Migration: Normalize any legacy local-offset/monotonic retry timestamps to UTC
 	if err := s.migrateRetryTimestamps(ctx); err != nil {
 		log.Printf("Warning: failed to migrate retry timestamps: %v", err)
+	}
+
+	if s.groupWriterCfg.Enabled {
+		if err := s.startGroupWriterLocked(ctx); err != nil {
+			s.db.Close()
+			s.db = nil
+			return err
+		}
 	}
 
 	// Start maintenance task
@@ -724,7 +911,7 @@ func (s *SQLiteStorage) initIdentity(ctx context.Context) error {
 	}
 
 	s.deviceID = deviceID
-	s.streamGenerationID = streamGenID
+	s.setStreamGenerationID(streamGenID)
 
 	if _, err := os.Stat(s.identityPath); err == nil {
 		if err := os.Remove(s.identityPath); err != nil {
@@ -856,6 +1043,22 @@ func verifyIdempotentEventMatch(event *events.CanonicalEvent, existingDev, exist
 }
 
 func (s *SQLiteStorage) Store(ctx context.Context, event *events.CanonicalEvent) error {
+	if event == nil {
+		return fmt.Errorf("%w: nil canonical event", ErrStoreFailedBeforeCommit)
+	}
+	if w := s.activeWriter(); w != nil {
+		errs, err := w.storeBatch(ctx, []*events.CanonicalEvent{event})
+		if !w.shouldFallbackOnRollback(err) {
+			if err != nil {
+				return err
+			}
+			if len(errs) > 0 && errs[0] != nil {
+				return errs[0]
+			}
+			return nil
+		}
+	}
+
 	var pendingSignals []health.Signal
 	defer func() {
 		if s.healthTracker != nil && len(pendingSignals) > 0 {
@@ -864,6 +1067,10 @@ func (s *SQLiteStorage) Store(ctx context.Context, event *events.CanonicalEvent)
 	}()
 
 	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.Store(ctx, event)
+	}
 	defer s.mu.Unlock()
 
 	if s.db == nil {
@@ -1006,7 +1213,7 @@ func (s *SQLiteStorage) Store(ctx context.Context, event *events.CanonicalEvent)
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("%w: %w", ErrStoreUncertain, err)
 	}
-	s.streamGenerationID = activeGenID
+	s.setStreamGenerationID(activeGenID)
 	if evRefsSaturated {
 		pendingSignals = append(pendingSignals, makeEvidenceRefsSaturatedSignal("finding_index"))
 	}
@@ -1036,8 +1243,44 @@ func scanStatusQuotaSeverity(status string) string {
 	}
 }
 
-// StoreScanStatus persists a detection scan outcome under s.mu and the unified SQLite disk quota boundary.
+// StoreBatch persists a slice of canonical events atomically via SQLiteGroupWriter when active,
+// falling back to sequential legacy Store execution when SQLiteGroupWriter is disabled.
+func (s *SQLiteStorage) StoreBatch(ctx context.Context, eventsList []*events.CanonicalEvent) ([]error, error) {
+	if len(eventsList) == 0 {
+		return nil, nil
+	}
+	if w := s.activeWriter(); w != nil {
+		errs, err := w.storeBatch(ctx, eventsList)
+		if !w.shouldFallbackOnRollback(err) {
+			return errs, err
+		}
+	}
+	errs := make([]error, len(eventsList))
+	for i, ev := range eventsList {
+		errs[i] = s.Store(ctx, ev)
+	}
+	return errs, nil
+}
+
+// StoreScanStatus persists a detection scan outcome under s.mu (or SQLiteGroupWriter when enabled)
+// and the unified SQLite disk quota boundary.
 func (s *SQLiteStorage) StoreScanStatus(ctx context.Context, rec *interfaces.ScanStatusRecord) error {
+	if rec == nil || rec.SourceEventID == "" {
+		return fmt.Errorf("%w: scan status record and source_event_id are required", ErrStoreFailedBeforeCommit)
+	}
+	if w := s.activeWriter(); w != nil {
+		errs, err := w.storeScanStatusBatch(ctx, []*interfaces.ScanStatusRecord{rec})
+		if !w.shouldFallbackOnRollback(err) {
+			if err != nil {
+				return err
+			}
+			if len(errs) > 0 && errs[0] != nil {
+				return errs[0]
+			}
+			return nil
+		}
+	}
+
 	var pendingSignals []health.Signal
 	defer func() {
 		if s.healthTracker != nil && len(pendingSignals) > 0 {
@@ -1046,6 +1289,10 @@ func (s *SQLiteStorage) StoreScanStatus(ctx context.Context, rec *interfaces.Sca
 	}()
 
 	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.StoreScanStatus(ctx, rec)
+	}
 	defer s.mu.Unlock()
 
 	if s.db == nil {
@@ -1311,6 +1558,127 @@ func (s *SQLiteStorage) GetScanStatusRecord(ctx context.Context, tenantID, sourc
 	return nil, scanStatusErrorFromLookup(lookup)
 }
 
+func (s *SQLiteStorage) effectiveWALAutoCheckpoint(pageSize int64) int {
+	if s.groupWriterCfg.WALAutoCheckpoint > 0 {
+		return s.groupWriterCfg.WALAutoCheckpoint
+	}
+	if pageSize <= 0 {
+		return 1000
+	}
+	// Preserve SQLite's default ~4.096 MB WAL auto-checkpoint budget when group writer
+	// is inactive; when active, allow ~12.288 MB WAL accumulation so burst writes
+	// coalesce in WAL before checkpointing while staying well below the 50 MiB quota.
+	walBytes := int64(4096 * 1000)
+	if s.groupWriterCfg.Enabled {
+		walBytes = 4096 * 3000
+	}
+	ckpt := int(walBytes / pageSize)
+	if ckpt < 250 {
+		return 250
+	}
+	return ckpt
+}
+
+// StoreDetectionBatch persists findings and terminal scan status records atomically via SQLiteGroupWriter
+// when active, falling back cleanly to StoreBatch + StoreScanStatusBatch when disabled or unavailable.
+func (s *SQLiteStorage) StoreDetectionBatch(ctx context.Context, findings []*events.CanonicalEvent, findingToStatusIdx []int, records []*interfaces.ScanStatusRecord) ([]error, []error, error) {
+	if w := s.activeWriter(); w != nil {
+		fErrs, sErrs, err := w.storeDetectionBatch(ctx, findings, findingToStatusIdx, records)
+		if !w.shouldFallbackOnRollback(err) {
+			return fErrs, sErrs, err
+		}
+	}
+	var fErrs []error
+	if len(findings) > 0 {
+		var err error
+		fErrs, err = s.StoreBatch(ctx, findings)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	failedByStatusIdx := make(map[int]bool)
+	for i, fe := range fErrs {
+		if fe != nil && i < len(findingToStatusIdx) && findingToStatusIdx[i] >= 0 {
+			failedByStatusIdx[findingToStatusIdx[i]] = true
+		}
+	}
+	stErrs := make([]error, len(records))
+	var runnableIdx []int
+	var runnableRecs []*interfaces.ScanStatusRecord
+	for i, rec := range records {
+		if failedByStatusIdx[i] {
+			stErrs[i] = ErrStatusSkippedDueToFindingFailure
+			continue
+		}
+		runnableIdx = append(runnableIdx, i)
+		runnableRecs = append(runnableRecs, rec)
+	}
+	if len(runnableRecs) > 0 {
+		subErrs, err := s.StoreScanStatusBatch(ctx, runnableRecs)
+		if err != nil {
+			return fErrs, nil, err
+		}
+		for pos, idx := range runnableIdx {
+			if pos < len(subErrs) {
+				stErrs[idx] = subErrs[pos]
+			}
+		}
+	}
+	return fErrs, stErrs, nil
+}
+
+// CommitForwarderBatch commits accepted event deletions and scan status transport updates
+// in one SQLiteGroupWriter transaction when active (or sequential disabled fallback).
+func (s *SQLiteStorage) CommitForwarderBatch(ctx context.Context, batch ForwarderMutationBatch) (ForwarderBatchResult, error) {
+	if w := s.activeWriter(); w != nil {
+		res, err := w.commitForwarderBatch(ctx, batch)
+		if !w.shouldFallbackOnRollback(err) {
+			return res, err
+		}
+	}
+	res := ForwarderBatchResult{
+		StatusAckErrs:           make([]error, len(batch.StatusAcks)),
+		StatusFailureErrs:       make([]error, len(batch.StatusFailures)),
+		StatusConflictErrs:      make([]error, len(batch.StatusConflicts)),
+		StatusPermanentFailErrs: make([]error, len(batch.StatusPermanentFailures)),
+	}
+	if len(batch.RemoveEventIDs) > 0 {
+		res.RemoveErr = s.RemoveEventsBatch(ctx, batch.RemoveEventIDs)
+	}
+	for i, ack := range batch.StatusAcks {
+		res.StatusAckErrs[i] = s.AckScanStatusBatch(ctx, ack.TenantID, ack.DeviceID, ack.Targets)
+	}
+	for i, fail := range batch.StatusFailures {
+		res.StatusFailureErrs[i] = s.MarkScanStatusTransportFailed(ctx, fail.TenantID, fail.Targets, fail.RetryAfter, fail.SendErr)
+	}
+	for i, conf := range batch.StatusConflicts {
+		res.StatusConflictErrs[i] = s.MarkScanStatusTransportConflict(ctx, conf.TenantID, conf.StatusID, conf.PayloadSHA256, conf.Reason)
+	}
+	for i, perm := range batch.StatusPermanentFailures {
+		res.StatusPermanentFailErrs[i] = s.MarkScanStatusTransportPermanentFailure(ctx, perm.TenantID, perm.StatusID, perm.PayloadSHA256, perm.TerminalState, perm.Reason)
+	}
+	return res, nil
+}
+
+// StoreScanStatusBatch persists detection scan status records cleanly via SQLiteGroupWriter
+// when enabled, falling back to sequential legacy StoreScanStatus calls when disabled.
+func (s *SQLiteStorage) StoreScanStatusBatch(ctx context.Context, records []*interfaces.ScanStatusRecord) ([]error, error) {
+	if len(records) == 0 {
+		return nil, nil
+	}
+	if w := s.activeWriter(); w != nil {
+		errs, err := w.storeScanStatusBatch(ctx, records)
+		if !w.shouldFallbackOnRollback(err) {
+			return errs, err
+		}
+	}
+	errs := make([]error, len(records))
+	for i, rec := range records {
+		errs[i] = s.StoreScanStatus(ctx, rec)
+	}
+	return errs, nil
+}
+
 type storageFootprint struct {
 	dbBytes       int64
 	walBytes      int64
@@ -1325,21 +1693,25 @@ type storageFootprint struct {
 }
 
 func (s *SQLiteStorage) measureFootprintLocked(ctx context.Context) (storageFootprint, error) {
+	return s.measureFootprintOn(ctx, s.db)
+}
+
+func (s *SQLiteStorage) measureFootprintOn(ctx context.Context, q sqlQueryRunner) (storageFootprint, error) {
 	physTotal, dbSz, walSz, shmSz, err := s.statSQLiteSizes()
 	if err != nil {
 		return storageFootprint{}, err
 	}
 	var pageCount, pageSize, freelistCount, autoVac int64
-	if err := s.db.QueryRowContext(ctx, "PRAGMA page_count;").Scan(&pageCount); err != nil {
+	if err := q.QueryRowContext(ctx, "PRAGMA page_count;").Scan(&pageCount); err != nil {
 		return storageFootprint{}, err
 	}
-	if err := s.db.QueryRowContext(ctx, "PRAGMA page_size;").Scan(&pageSize); err != nil {
+	if err := q.QueryRowContext(ctx, "PRAGMA page_size;").Scan(&pageSize); err != nil {
 		return storageFootprint{}, err
 	}
-	if err := s.db.QueryRowContext(ctx, "PRAGMA freelist_count;").Scan(&freelistCount); err != nil {
+	if err := q.QueryRowContext(ctx, "PRAGMA freelist_count;").Scan(&freelistCount); err != nil {
 		return storageFootprint{}, err
 	}
-	if err := s.db.QueryRowContext(ctx, "PRAGMA auto_vacuum;").Scan(&autoVac); err != nil {
+	if err := q.QueryRowContext(ctx, "PRAGMA auto_vacuum;").Scan(&autoVac); err != nil {
 		return storageFootprint{}, err
 	}
 
@@ -1365,20 +1737,24 @@ func (s *SQLiteStorage) measureFootprintLocked(ctx context.Context) (storageFoot
 }
 
 func (s *SQLiteStorage) compactLocked(ctx context.Context) (fp storageFootprint, ckptBusy int, err error) {
-	fp, err = s.measureFootprintLocked(ctx)
+	return s.compactOn(ctx, s.db)
+}
+
+func (s *SQLiteStorage) compactOn(ctx context.Context, q sqlQueryRunner) (fp storageFootprint, ckptBusy int, err error) {
+	fp, err = s.measureFootprintOn(ctx, q)
 	if err != nil {
 		return fp, 0, err
 	}
 	if fp.autoVacuum == 2 && fp.freelistCount > 0 {
-		if _, vErr := s.db.ExecContext(ctx, "PRAGMA incremental_vacuum;"); vErr != nil {
+		if _, vErr := q.ExecContext(ctx, "PRAGMA incremental_vacuum;"); vErr != nil {
 			log.Printf("Warning: SQLite incremental_vacuum returned error during quota compaction: %v", vErr)
 		}
 	}
 	var logFrames, ckptFrames int
-	if cpErr := s.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);").Scan(&ckptBusy, &logFrames, &ckptFrames); cpErr != nil {
+	if cpErr := q.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);").Scan(&ckptBusy, &logFrames, &ckptFrames); cpErr != nil {
 		return fp, 0, fmt.Errorf("wal_checkpoint(TRUNCATE) failed: %w", cpErr)
 	}
-	fp, err = s.measureFootprintLocked(ctx)
+	fp, err = s.measureFootprintOn(ctx, q)
 	return fp, ckptBusy, err
 }
 
@@ -1400,9 +1776,13 @@ func (s *SQLiteStorage) pruneQuotaBatchLocked(ctx context.Context, sev string, b
 }
 
 func (s *SQLiteStorage) pruneQuotaBatchDetailedLocked(ctx context.Context, sev string, batchSize int) (pruneBatchOutcome, error) {
+	return s.pruneQuotaBatchDetailedOn(ctx, s.db, sev, batchSize)
+}
+
+func (s *SQLiteStorage) pruneQuotaBatchDetailedOn(ctx context.Context, runner sqlRunner, sev string, batchSize int) (pruneBatchOutcome, error) {
 	var outcome pruneBatchOutcome
 
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	tx, err := runner.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 	if err != nil {
 		return outcome, fmt.Errorf("failed to begin quota pruning tx: %w", err)
 	}
@@ -1618,7 +1998,7 @@ func (s *SQLiteStorage) pruneQuotaBatchDetailedLocked(ctx context.Context, sev s
 		return outcome, fmt.Errorf("failed to commit quota pruning tx: %w", err)
 	}
 
-	if prefixSig, pErr := s.evaluatePrefixBlockageSignalLocked(ctx, "quota_pruning"); pErr == nil && prefixSig != nil {
+	if prefixSig, pErr := s.evaluatePrefixBlockageSignalOn(ctx, runner, "quota_pruning"); pErr == nil && prefixSig != nil {
 		if prefixSig.State == health.StorageStatePrefixBlocked || (s.healthTracker != nil && s.healthTracker.isPrefixBlocked()) {
 			outcome.prefixBlockSignal = prefixSig
 		}
@@ -1636,7 +2016,11 @@ func (s *SQLiteStorage) pruneQuotaBatchDetailedLocked(ctx context.Context, sev s
 }
 
 func (s *SQLiteStorage) setEmergencyStateLocked(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, `UPDATE agent_state SET storage_pressure_state = 'EMERGENCY', last_pressure_at = CURRENT_TIMESTAMP WHERE id = 1`); err != nil {
+	return s.setEmergencyStateOn(ctx, s.db)
+}
+
+func (s *SQLiteStorage) setEmergencyStateOn(ctx context.Context, q sqlQueryRunner) error {
+	if _, err := q.ExecContext(ctx, `UPDATE agent_state SET storage_pressure_state = 'EMERGENCY', last_pressure_at = CURRENT_TIMESTAMP WHERE id = 1`); err != nil {
 		return fmt.Errorf("failed to update emergency state: %w", err)
 	}
 	return nil
@@ -1652,15 +2036,19 @@ func (s *SQLiteStorage) enforceQuota(ctx context.Context, incomingSeverity strin
 }
 
 func (s *SQLiteStorage) enforceQuotaLocked(ctx context.Context, incomingSeverity string, estimatedSize int64) ([]health.Signal, error) {
+	return s.enforceQuotaOn(ctx, s.db, incomingSeverity, estimatedSize)
+}
+
+func (s *SQLiteStorage) enforceQuotaOn(ctx context.Context, runner sqlRunner, incomingSeverity string, estimatedSize int64) ([]health.Signal, error) {
 	var signals []health.Signal
 
-	fp, err := s.measureFootprintLocked(ctx)
+	fp, err := s.measureFootprintOn(ctx, runner)
 	if err != nil {
 		return signals, err
 	}
 
 	var prevPressure sql.NullString
-	_ = s.db.QueryRowContext(ctx, `SELECT storage_pressure_state FROM agent_state WHERE id = 1`).Scan(&prevPressure)
+	_ = runner.QueryRowContext(ctx, `SELECT storage_pressure_state FROM agent_state WHERE id = 1`).Scan(&prevPressure)
 	wasDegraded := (prevPressure.String == "PRUNING" || prevPressure.String == "EMERGENCY")
 
 	targetBytes := int64(float64(s.quotaBytes) * 0.9)
@@ -1668,7 +2056,7 @@ func (s *SQLiteStorage) enforceQuotaLocked(ctx context.Context, incomingSeverity
 	// Fast path: physical footprint + incoming estimate fits comfortably below quota.
 	if fp.physicalTotal+estimatedSize < s.quotaBytes {
 		if wasDegraded && fp.physicalTotal+estimatedSize < targetBytes {
-			if _, err := s.db.ExecContext(ctx, `UPDATE agent_state SET storage_pressure_state = 'OK' WHERE id = 1 AND storage_pressure_state != 'OK'`); err != nil {
+			if _, err := runner.ExecContext(ctx, `UPDATE agent_state SET storage_pressure_state = 'OK' WHERE id = 1 AND storage_pressure_state != 'OK'`); err != nil {
 				return signals, fmt.Errorf("failed to update OK state: %w", err)
 			}
 			signals = append(signals, health.Signal{
@@ -1693,7 +2081,7 @@ func (s *SQLiteStorage) enforceQuotaLocked(ctx context.Context, incomingSeverity
 		fp.logicalUsed+estimatedSize < s.quotaBytes &&
 		fp.freelistBytes >= estimatedSize+4*fp.pageSize {
 		if wasDegraded && fp.physicalTotal+estimatedSize < targetBytes {
-			if _, err := s.db.ExecContext(ctx, `UPDATE agent_state SET storage_pressure_state = 'OK' WHERE id = 1 AND storage_pressure_state != 'OK'`); err != nil {
+			if _, err := runner.ExecContext(ctx, `UPDATE agent_state SET storage_pressure_state = 'OK' WHERE id = 1 AND storage_pressure_state != 'OK'`); err != nil {
 				return signals, fmt.Errorf("failed to update OK state on freelist fast path: %w", err)
 			}
 			signals = append(signals, health.Signal{
@@ -1711,13 +2099,13 @@ func (s *SQLiteStorage) enforceQuotaLocked(ctx context.Context, incomingSeverity
 	}
 
 	// Phase 1: Non-destructive compaction (incremental vacuum + WAL TRUNCATE) before any deletion.
-	fp, ckptBusy, err := s.compactLocked(ctx)
+	fp, ckptBusy, err := s.compactOn(ctx, runner)
 	if err != nil {
 		return signals, err
 	}
 	if fp.physicalTotal+estimatedSize < s.quotaBytes {
 		if wasDegraded && fp.physicalTotal+estimatedSize < targetBytes {
-			if _, err := s.db.ExecContext(ctx, `UPDATE agent_state SET storage_pressure_state = 'OK' WHERE id = 1 AND storage_pressure_state != 'OK'`); err != nil {
+			if _, err := runner.ExecContext(ctx, `UPDATE agent_state SET storage_pressure_state = 'OK' WHERE id = 1 AND storage_pressure_state != 'OK'`); err != nil {
 				return signals, fmt.Errorf("failed to update OK state: %w", err)
 			}
 			signals = append(signals, health.Signal{
@@ -1731,7 +2119,7 @@ func (s *SQLiteStorage) enforceQuotaLocked(ctx context.Context, incomingSeverity
 				},
 			})
 		} else if !wasDegraded {
-			if _, err := s.db.ExecContext(ctx, `UPDATE agent_state SET storage_pressure_state = 'OK' WHERE id = 1 AND storage_pressure_state != 'OK'`); err != nil {
+			if _, err := runner.ExecContext(ctx, `UPDATE agent_state SET storage_pressure_state = 'OK' WHERE id = 1 AND storage_pressure_state != 'OK'`); err != nil {
 				return signals, fmt.Errorf("failed to update OK state: %w", err)
 			}
 		}
@@ -1741,7 +2129,7 @@ func (s *SQLiteStorage) enforceQuotaLocked(ctx context.Context, incomingSeverity
 	if ckptBusy != 0 {
 		log.Printf("Storage compaction blocked (busy=%d, physical=%d, wal=%d, quota=%d); preserving buffered events and signaling STORAGE_EMERGENCY",
 			ckptBusy, fp.physicalTotal, fp.walBytes, s.quotaBytes)
-		if err := s.setEmergencyStateLocked(ctx); err != nil {
+		if err := s.setEmergencyStateOn(ctx, runner); err != nil {
 			return signals, err
 		}
 		signals = append(signals, health.Signal{
@@ -1781,7 +2169,7 @@ func (s *SQLiteStorage) enforceQuotaLocked(ctx context.Context, incomingSeverity
 				break
 			}
 
-			out, err := s.pruneQuotaBatchDetailedLocked(ctx, sev, pruneBatchSize)
+			out, err := s.pruneQuotaBatchDetailedOn(ctx, runner, sev, pruneBatchSize)
 			if err != nil {
 				return signals, err
 			}
@@ -1831,7 +2219,7 @@ func (s *SQLiteStorage) enforceQuotaLocked(ctx context.Context, incomingSeverity
 				signals = append(signals, *out.prefixBlockSignal)
 			}
 
-			fp, ckptBusy, err = s.compactLocked(ctx)
+			fp, ckptBusy, err = s.compactOn(ctx, runner)
 			if err != nil {
 				return signals, err
 			}
@@ -1840,7 +2228,7 @@ func (s *SQLiteStorage) enforceQuotaLocked(ctx context.Context, incomingSeverity
 				break
 			}
 			if fp.physicalTotal+estimatedSize < targetBytes {
-				if _, err := s.db.ExecContext(ctx, `UPDATE agent_state SET storage_pressure_state = 'OK' WHERE id = 1`); err != nil {
+				if _, err := runner.ExecContext(ctx, `UPDATE agent_state SET storage_pressure_state = 'OK' WHERE id = 1`); err != nil {
 					return signals, fmt.Errorf("failed to update OK state on recovery: %w", err)
 				}
 				log.Printf("Disk pressure recovered via bounded pruning and compaction: pruned=%d physical=%d freelist_pages=%d",
@@ -1876,18 +2264,18 @@ func (s *SQLiteStorage) enforceQuotaLocked(ctx context.Context, incomingSeverity
 		}
 	}
 
-	fp, err = s.measureFootprintLocked(ctx)
+	fp, err = s.measureFootprintOn(ctx, runner)
 	if err != nil {
 		return signals, err
 	}
 	if fp.physicalTotal+estimatedSize >= s.quotaBytes {
-		if err := s.setEmergencyStateLocked(ctx); err != nil {
+		if err := s.setEmergencyStateOn(ctx, runner); err != nil {
 			return signals, err
 		}
 		var criticalBypassTotal int64
 		if isCriticalSeverity(incomingSeverity) {
-			if _, bErr := s.db.ExecContext(ctx, `UPDATE agent_state SET critical_emergency_writes_total = critical_emergency_writes_total + 1 WHERE id = 1`); bErr == nil {
-				_ = s.db.QueryRowContext(ctx, `SELECT critical_emergency_writes_total FROM agent_state WHERE id = 1`).Scan(&criticalBypassTotal)
+			if _, bErr := runner.ExecContext(ctx, `UPDATE agent_state SET critical_emergency_writes_total = critical_emergency_writes_total + 1 WHERE id = 1`); bErr == nil {
+				_ = runner.QueryRowContext(ctx, `SELECT critical_emergency_writes_total FROM agent_state WHERE id = 1`).Scan(&criticalBypassTotal)
 			}
 		}
 		signals = append(signals, health.Signal{
@@ -1915,7 +2303,7 @@ func (s *SQLiteStorage) enforceQuotaLocked(ctx context.Context, incomingSeverity
 	}
 
 	if totalPruned == 0 {
-		if _, err := s.db.ExecContext(ctx, `UPDATE agent_state SET storage_pressure_state = 'OK' WHERE id = 1 AND storage_pressure_state != 'OK'`); err != nil {
+		if _, err := runner.ExecContext(ctx, `UPDATE agent_state SET storage_pressure_state = 'OK' WHERE id = 1 AND storage_pressure_state != 'OK'`); err != nil {
 			return signals, fmt.Errorf("failed to update OK state: %w", err)
 		}
 	}
@@ -1948,6 +2336,33 @@ func (s *SQLiteStorage) getTotalSize() (int64, error) {
 	return total, err
 }
 
+// InspectSQLiteTableFootprint performs a read-only dbstat query breaking down page and byte usage
+// per table and index without modifying storage state or checkpointing the WAL.
+func (s *SQLiteStorage) InspectSQLiteTableFootprint(ctx context.Context) ([]TableFootprint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, errors.New("DEGRADED_STORAGE: DB not initialized")
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT name, COUNT(*), SUM(pgsize) FROM dbstat GROUP BY name ORDER BY SUM(pgsize) DESC, name ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TableFootprint
+	for rows.Next() {
+		var tf TableFootprint
+		if sErr := rows.Scan(&tf.Name, &tf.Pages, &tf.Bytes); sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, tf)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (s *SQLiteStorage) maintenanceTask(ctx context.Context) {
 	defer s.maintenanceWg.Done()
 	ticker := time.NewTicker(5 * time.Minute)
@@ -1957,6 +2372,10 @@ func (s *SQLiteStorage) maintenanceTask(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if w := s.activeWriter(); w != nil {
+				_ = w.maintenanceCheckpoint(ctx)
+				continue
+			}
 			s.mu.Lock()
 			if s.db != nil {
 				s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE);")
@@ -1966,18 +2385,101 @@ func (s *SQLiteStorage) maintenanceTask(ctx context.Context) {
 	}
 }
 
+// FlushGroupWriter waits until all currently queued operations in SQLiteGroupWriter
+// have committed or failed, returning immediately when the group writer is inactive.
+func (s *SQLiteStorage) FlushGroupWriter(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	w := s.activeWriter()
+	if w == nil {
+		return nil
+	}
+	return w.flush(ctx)
+}
+
+// PreStorageCloseFlush flushes any active group writer before closing and flushing the
+// external loss sidecar bridge, then drains the group writer once more so sidecar receipts
+// are durable before retention-readiness inspection or Close().
+func (s *SQLiteStorage) PreStorageCloseFlush(ctx context.Context, bridge *ExternalLossBridge) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if w := s.activeWriter(); w != nil {
+		if err := w.flush(ctx); err != nil {
+			return err
+		}
+	}
+	var bridgeErr error
+	if bridge != nil {
+		bridgeErr = bridge.CloseAndFlush(ctx)
+	}
+	if w := s.activeWriter(); w != nil {
+		flushErr := w.flush(ctx)
+		if bridgeErr == nil && flushErr != nil {
+			return flushErr
+		}
+	}
+	return bridgeErr
+}
+
 func (s *SQLiteStorage) Close() error {
+	return s.CloseWithContext(context.Background())
+}
+
+// CloseWithContext implements Decision H's bounded shutdown drain contract:
+// stops accepting new work on deadline expiry, records incomplete shutdown status,
+// waits unconditionally for writer exit, and only then invokes s.db.Close().
+func (s *SQLiteStorage) CloseWithContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if s.maintenanceCancel != nil {
 		s.maintenanceCancel()
 		s.maintenanceWg.Wait()
 	}
 
+	var drainErr error
+	s.writerSwitchMu.Lock()
+	s.writerMu.RLock()
+	w := s.writer
+	s.writerMu.RUnlock()
+	if w != nil {
+		drainCtx := ctx
+		var cancel context.CancelFunc
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			drainTimeout := w.cfg.ShutdownDrainTimeout
+			if drainTimeout <= 0 {
+				drainTimeout = DefaultGroupWriterShutdownDrainTimeout
+			}
+			drainCtx, cancel = context.WithTimeout(ctx, drainTimeout)
+		}
+		drainErr = w.close(drainCtx)
+		if cancel != nil {
+			cancel()
+		}
+		diag := w.diagnostics()
+		s.writerMu.Lock()
+		s.writer = nil
+		s.lastWriterDiag = &diag
+		s.writerMu.Unlock()
+	}
+	s.writerSwitchMu.Unlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var closeErr error
 	if s.db != nil {
-		return s.db.Close()
+		closeErr = s.db.Close()
+		s.db = nil
 	}
-	return nil
+	if drainErr != nil && closeErr != nil {
+		return fmt.Errorf("%w (db close: %v)", drainErr, closeErr)
+	}
+	if drainErr != nil {
+		return drainErr
+	}
+	return closeErr
 }
 
 func (s *SQLiteStorage) GetDeviceID() string {
@@ -1986,15 +2488,17 @@ func (s *SQLiteStorage) GetDeviceID() string {
 
 // GetStreamGenerationID returns the durable stream generation UUID for this storage instance.
 func (s *SQLiteStorage) GetStreamGenerationID() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.streamGenerationID
+	return s.currentStreamGenerationID()
 }
 
 // ResetStreamGeneration explicitly rotates stream_generation_id to a fresh CSPRNG UUIDv4
 // and resets next_seq_no to 1 inside one serializable transaction while preserving existing
 // queued events and DLQ entries with their prior stream_generation_id.
 func (s *SQLiteStorage) ResetStreamGeneration(ctx context.Context, reason string) (string, string, error) {
+	if w := s.activeWriter(); w != nil {
+		return w.resetStreamGeneration(ctx, reason)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
@@ -2007,6 +2511,22 @@ func (s *SQLiteStorage) ResetStreamGeneration(ctx context.Context, reason string
 	}
 	defer tx.Rollback()
 
+	oldGenID, newGenID, err := s.resetStreamGenerationInTx(ctx, tx)
+	if err != nil {
+		return "", "", err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return "", "", fmt.Errorf("failed to commit stream generation reset: %w", err)
+	}
+
+	s.setStreamGenerationID(newGenID)
+	log.Printf("Stream generation rotated explicitly (device_id=%s old_generation=%s new_generation=%s reason=%q)",
+		s.deviceID, oldGenID, newGenID, reason)
+	return oldGenID, newGenID, nil
+}
+
+func (s *SQLiteStorage) resetStreamGenerationInTx(ctx context.Context, tx *sql.Tx) (string, string, error) {
 	var oldGenID string
 	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(stream_generation_id, '') FROM agent_state WHERE id = 1").Scan(&oldGenID); err != nil {
 		return "", "", fmt.Errorf("failed to read active stream generation: %w", err)
@@ -2041,27 +2561,23 @@ func (s *SQLiteStorage) ResetStreamGeneration(ctx context.Context, reason string
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		return "", "", fmt.Errorf("failed to commit stream generation reset: %w", err)
-	}
-
-	s.streamGenerationID = newGenID
-	log.Printf("Stream generation rotated explicitly (device_id=%s old_generation=%s new_generation=%s reason=%q)",
-		s.deviceID, oldGenID, newGenID, reason)
 	return oldGenID, newGenID, nil
 }
 
 func (s *SQLiteStorage) getClock() time.Time {
-	if s.clock != nil {
-		return s.clock()
+	s.clockMu.Lock()
+	clk := s.clock
+	s.clockMu.Unlock()
+	if clk != nil {
+		return clk()
 	}
 	return time.Now()
 }
 
 // SetClock configures a deterministic clock seam for retry and scheduling tests.
 func (s *SQLiteStorage) SetClock(clock func() time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.clockMu.Lock()
+	defer s.clockMu.Unlock()
 	s.clock = clock
 }
 
@@ -2080,8 +2596,13 @@ func (s *SQLiteStorage) GetPendingEvents(ctx context.Context, limit int) ([]*eve
 		}
 	}()
 
+	muLocked := true
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer func() {
+		if muLocked {
+			s.mu.Unlock()
+		}
+	}()
 
 	if s.db == nil {
 		return nil, errors.New("DEGRADED_STORAGE: DB not initialized")
@@ -2138,13 +2659,25 @@ func (s *SQLiteStorage) GetPendingEvents(ctx context.Context, limit int) ([]*eve
 	}
 	rows.Close()
 
-	for _, c := range corrupt {
-		evRefsSat, err := s.moveRawToDLQLocked(ctx, c.EventID, c.DeviceID, c.StreamGenerationID, c.SeqNo, c.Payload, "local_deserialization_error", "Failed to deserialize JSON")
-		if err != nil {
-			return nil, fmt.Errorf("failed to move corrupt event %s to DLQ: %w", c.EventID, err)
+	if len(corrupt) > 0 {
+		if w := s.activeWriter(); w != nil {
+			s.mu.Unlock()
+			muLocked = false
+			for _, c := range corrupt {
+				if err := w.moveRawToDLQ(ctx, c.EventID, c.DeviceID, c.StreamGenerationID, c.SeqNo, c.Payload, "local_deserialization_error", "Failed to deserialize JSON", "corrupt_dlq"); err != nil {
+					return nil, fmt.Errorf("failed to move corrupt event %s to DLQ: %w", c.EventID, err)
+				}
+			}
+			return results, nil
 		}
-		if evRefsSat {
-			pendingSignals = append(pendingSignals, makeEvidenceRefsSaturatedSignal("corrupt_dlq"))
+		for _, c := range corrupt {
+			evRefsSat, err := s.moveRawToDLQLocked(ctx, c.EventID, c.DeviceID, c.StreamGenerationID, c.SeqNo, c.Payload, "local_deserialization_error", "Failed to deserialize JSON")
+			if err != nil {
+				return nil, fmt.Errorf("failed to move corrupt event %s to DLQ: %w", c.EventID, err)
+			}
+			if evRefsSat {
+				pendingSignals = append(pendingSignals, makeEvidenceRefsSaturatedSignal("corrupt_dlq"))
+			}
 		}
 	}
 
@@ -2162,8 +2695,16 @@ func (s *SQLiteStorage) moveRawToDLQLocked(ctx context.Context, eventID, deviceI
 	}
 	defer tx.Rollback()
 
+	evRefsSat, err := s.moveRawToDLQInTx(ctx, tx, eventID, deviceID, streamGenID, seqNo, payload, failureType, failureReason)
+	if err != nil {
+		return false, err
+	}
+	return evRefsSat, tx.Commit()
+}
+
+func (s *SQLiteStorage) moveRawToDLQInTx(ctx context.Context, tx sqlQueryRunner, eventID, deviceID, streamGenID string, seqNo int64, payload, failureType, failureReason string) (bool, error) {
 	var existingPayload string
-	err = tx.QueryRowContext(ctx, "SELECT payload FROM dead_letter_queue WHERE event_id = ?", eventID).Scan(&existingPayload)
+	err := tx.QueryRowContext(ctx, "SELECT payload FROM dead_letter_queue WHERE event_id = ?", eventID).Scan(&existingPayload)
 	if err == nil {
 		if existingPayload != payload {
 			return false, fmt.Errorf("integrity error: event_id %s already in DLQ with different payload", eventID)
@@ -2212,10 +2753,20 @@ func (s *SQLiteStorage) moveRawToDLQLocked(ctx context.Context, eventID, deviceI
 	if err != nil {
 		return false, fmt.Errorf("failed to bound finding evidence references on DLQ: %w", err)
 	}
-	return evRefsSat, tx.Commit()
+	return evRefsSat, nil
 }
 
 func (s *SQLiteStorage) RemoveEvent(ctx context.Context, eventID string) error {
+	if eventID == "" {
+		return nil
+	}
+	if w := s.activeWriter(); w != nil {
+		err := w.removeEvents(ctx, []string{eventID})
+		if !w.shouldFallbackOnRollback(err) {
+			return err
+		}
+	}
+
 	var pendingSignals []health.Signal
 	defer func() {
 		if s.healthTracker != nil && len(pendingSignals) > 0 {
@@ -2224,6 +2775,10 @@ func (s *SQLiteStorage) RemoveEvent(ctx context.Context, eventID string) error {
 	}()
 
 	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.RemoveEvent(ctx, eventID)
+	}
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return errors.New("DEGRADED_STORAGE: DB not initialized")
@@ -2235,46 +2790,9 @@ func (s *SQLiteStorage) RemoveEvent(ctx context.Context, eventID string) error {
 	}
 	defer tx.Rollback()
 
-	var deletedPayload string
-	var tenantID string
-	if scanErr := tx.QueryRowContext(ctx, "SELECT payload FROM events WHERE event_id = ?", eventID).Scan(&deletedPayload); scanErr == nil {
-		tenantID = parsePayloadForLoss(deletedPayload).TenantID
-	} else if !errors.Is(scanErr, sql.ErrNoRows) {
-		return scanErr
-	}
-
-	if _, err := tx.ExecContext(ctx, "DELETE FROM events WHERE event_id = ?", eventID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE finding_evidence_refs
-		SET evidence_state = 'FORWARDED_ACKED', loss_reason = '', updated_at = CURRENT_TIMESTAMP
-		WHERE source_event_id = ? AND evidence_state = 'ACTIVE' AND (tenant_id = ? OR ? = '')
-	`, eventID, tenantID, tenantID); err != nil {
-		return err
-	}
-	// Clean up non-loss resolved references once the associated finding itself is confirmed ACKed.
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM finding_evidence_refs
-		WHERE finding_event_id = ? AND (tenant_id = ? OR ? = '')
-		  AND evidence_state IN ('ACTIVE', 'FORWARDED_ACKED', 'SOURCE_NOT_IN_EVENTS', 'SOURCE_TENANT_MISMATCH')
-	`, eventID, tenantID, tenantID); err != nil {
-		return err
-	}
-	// When a finding is confirmed ACKed after source pruning/DLQ loss, transition explicitly to
-	// ACKED_AFTER_EVIDENCE_LOSS (never silently erasing evidence-loss history) and keep terminal refs bounded.
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE finding_evidence_refs
-		SET evidence_state = 'ACKED_AFTER_EVIDENCE_LOSS',
-		    updated_at = CURRENT_TIMESTAMP
-		WHERE finding_event_id = ? AND (tenant_id = ? OR ? = '')
-		  AND evidence_state IN ('PRUNED_UNEXPORTED', 'SOURCE_IN_DLQ')
-	`, eventID, tenantID, tenantID); err != nil {
-		return err
-	}
-	evRefsSat, err := compactEvidenceRefsTx(ctx, tx)
+	evRefsSat, err := s.removeEventInTx(ctx, tx, eventID)
 	if err != nil {
-		return fmt.Errorf("failed to bound finding evidence references on RemoveEvent: %w", err)
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -2289,20 +2807,184 @@ func (s *SQLiteStorage) RemoveEvent(ctx context.Context, eventID string) error {
 	return nil
 }
 
+// RemoveEventsBatch removes a slice of HTTP-202-acknowledged events cleanly via SQLiteGroupWriter
+// when enabled (or a single serializable transaction when disabled).
+func (s *SQLiteStorage) RemoveEventsBatch(ctx context.Context, eventIDs []string) error {
+	if len(eventIDs) == 0 {
+		return nil
+	}
+	if w := s.activeWriter(); w != nil {
+		err := w.removeEvents(ctx, eventIDs)
+		if !w.shouldFallbackOnRollback(err) {
+			return err
+		}
+	}
+
+	var pendingSignals []health.Signal
+	defer func() {
+		if s.healthTracker != nil && len(pendingSignals) > 0 {
+			s.healthTracker.dispatch(pendingSignals)
+		}
+	}()
+
+	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.RemoveEventsBatch(ctx, eventIDs)
+	}
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return errors.New("DEGRADED_STORAGE: DB not initialized")
+	}
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	evRefsSatAny, err := s.removeEventsFastInTx(ctx, tx, eventIDs)
+	if err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if evRefsSatAny {
+		pendingSignals = append(pendingSignals, makeEvidenceRefsSaturatedSignal("remove_event"))
+	}
+	return nil
+}
+
+func (s *SQLiteStorage) removeEventsFastInTx(ctx context.Context, tx sqlQueryRunner, eventIDs []string) (bool, error) {
+	ids := make([]string, 0, len(eventIDs))
+	for _, eid := range eventIDs {
+		if eid != "" {
+			ids = append(ids, eid)
+		}
+	}
+	if len(ids) == 0 {
+		return false, nil
+	}
+
+	var hasRefs int
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM finding_evidence_refs LIMIT 1)").Scan(&hasRefs); err != nil {
+		return false, err
+	}
+	if hasRefs == 0 {
+		const chunkSize = 64
+		for start := 0; start < len(ids); start += chunkSize {
+			end := start + chunkSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			chunk := ids[start:end]
+			placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+			args := make([]interface{}, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM events WHERE event_id IN ("+placeholders+")", args...); err != nil {
+				return false, err
+			}
+		}
+		return false, nil
+	}
+
+	for _, eid := range ids {
+		if _, err := s.removeEventCoreInTx(ctx, tx, eid, true); err != nil {
+			return false, err
+		}
+	}
+	evRefsSat, err := compactEvidenceRefsTx(ctx, tx)
+	if err != nil {
+		return false, fmt.Errorf("failed to bound finding evidence references on RemoveEvent: %w", err)
+	}
+	return evRefsSat, nil
+}
+
+func (s *SQLiteStorage) removeEventInTx(ctx context.Context, tx *sql.Tx, eventID string) (bool, error) {
+	return s.removeEventCoreInTx(ctx, tx, eventID, false)
+}
+
+func (s *SQLiteStorage) removeEventCoreInTx(ctx context.Context, tx sqlQueryRunner, eventID string, skipCompact bool) (bool, error) {
+	var deletedPayload string
+	var tenantID string
+	if scanErr := tx.QueryRowContext(ctx, "SELECT payload FROM events WHERE event_id = ?", eventID).Scan(&deletedPayload); scanErr == nil {
+		tenantID = parsePayloadForLoss(deletedPayload).TenantID
+	} else if !errors.Is(scanErr, sql.ErrNoRows) {
+		return false, scanErr
+	}
+
+	if _, err := tx.ExecContext(ctx, "DELETE FROM events WHERE event_id = ?", eventID); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE finding_evidence_refs
+		SET evidence_state = 'FORWARDED_ACKED', loss_reason = '', updated_at = CURRENT_TIMESTAMP
+		WHERE source_event_id = ? AND evidence_state = 'ACTIVE' AND (tenant_id = ? OR ? = '')
+	`, eventID, tenantID, tenantID); err != nil {
+		return false, err
+	}
+	// Clean up non-loss resolved references once the associated finding itself is confirmed ACKed.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM finding_evidence_refs
+		WHERE finding_event_id = ? AND (tenant_id = ? OR ? = '')
+		  AND evidence_state IN ('ACTIVE', 'FORWARDED_ACKED', 'SOURCE_NOT_IN_EVENTS', 'SOURCE_TENANT_MISMATCH')
+	`, eventID, tenantID, tenantID); err != nil {
+		return false, err
+	}
+	// When a finding is confirmed ACKed after source pruning/DLQ loss, transition explicitly to
+	// ACKED_AFTER_EVIDENCE_LOSS (never silently erasing evidence-loss history) and keep terminal refs bounded.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE finding_evidence_refs
+		SET evidence_state = 'ACKED_AFTER_EVIDENCE_LOSS',
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE finding_event_id = ? AND (tenant_id = ? OR ? = '')
+		  AND evidence_state IN ('PRUNED_UNEXPORTED', 'SOURCE_IN_DLQ')
+	`, eventID, tenantID, tenantID); err != nil {
+		return false, err
+	}
+	if skipCompact {
+		return false, nil
+	}
+	evRefsSat, err := compactEvidenceRefsTx(ctx, tx)
+	if err != nil {
+		return false, fmt.Errorf("failed to bound finding evidence references on RemoveEvent: %w", err)
+	}
+	return evRefsSat, nil
+}
+
 const (
 	maxBackoffSeconds    = 3600  // 1 hour cap
 	maxRetryAfterSeconds = 86400 // 24 hours max server-specified retry-after
 )
 
 func (s *SQLiteStorage) MarkFailed(ctx context.Context, eventID string, retryAfter int, err error) error {
+	if w := s.activeWriter(); w != nil {
+		err := w.markEventFailed(ctx, eventID, retryAfter)
+		if !w.shouldFallbackOnRollback(err) {
+			return err
+		}
+	}
+
 	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.MarkFailed(ctx, eventID, retryAfter, err)
+	}
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return errors.New("DEGRADED_STORAGE: DB not initialized")
 	}
 
+	return s.markEventFailedInTx(ctx, s.db, s.getClock().UTC(), eventID, retryAfter)
+}
+
+func (s *SQLiteStorage) markEventFailedInTx(ctx context.Context, runner sqlQueryRunner, now time.Time, eventID string, retryAfter int) error {
 	var attemptCount int
-	if err := s.db.QueryRowContext(ctx, "SELECT attempt_count FROM events WHERE event_id = ?", eventID).Scan(&attemptCount); err != nil {
+	if err := runner.QueryRowContext(ctx, "SELECT attempt_count FROM events WHERE event_id = ?", eventID).Scan(&attemptCount); err != nil {
 		return err
 	}
 
@@ -2311,7 +2993,7 @@ func (s *SQLiteStorage) MarkFailed(ctx context.Context, eventID string, retryAft
 		attemptCount = 1
 	}
 
-	now := s.getClock().UTC()
+	now = now.UTC()
 	var nextAttemptAt time.Time
 	if retryAfter > 0 {
 		// F13: Bounded retry-after against integer/duration overflow
@@ -2339,7 +3021,7 @@ func (s *SQLiteStorage) MarkFailed(ctx context.Context, eventID string, retryAft
 	// F01: Format as canonical UTC text matching SQLite CURRENT_TIMESTAMP format ("YYYY-MM-DD HH:MM:SS")
 	formattedTS := nextAttemptAt.UTC().Format("2006-01-02 15:04:05")
 
-	_, updateErr := s.db.ExecContext(ctx, `
+	_, updateErr := runner.ExecContext(ctx, `
 		UPDATE events SET attempt_count = ?, next_attempt_at = ? WHERE event_id = ?
 	`, attemptCount, formattedTS, eventID)
 	return updateErr
@@ -2448,6 +3130,20 @@ func parseRetryTimestamp(raw string) (time.Time, bool) {
 }
 
 func (s *SQLiteStorage) MoveToDLQ(ctx context.Context, event *events.CanonicalEvent, failureType, failureReason string) error {
+	if event == nil {
+		return fmt.Errorf("%w: nil canonical event", ErrStoreFailedBeforeCommit)
+	}
+	if w := s.activeWriter(); w != nil {
+		payload, err := event.Serialize()
+		if err != nil {
+			return err
+		}
+		err = w.moveEventToDLQ(ctx, event.EventID, event.DeviceID, event.StreamGenerationID, event.SeqNo, string(payload), failureType, failureReason, "move_to_dlq")
+		if !w.shouldFallbackOnRollback(err) {
+			return err
+		}
+	}
+
 	var pendingSignals []health.Signal
 	defer func() {
 		if s.healthTracker != nil && len(pendingSignals) > 0 {
@@ -2456,6 +3152,10 @@ func (s *SQLiteStorage) MoveToDLQ(ctx context.Context, event *events.CanonicalEv
 	}()
 
 	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.MoveToDLQ(ctx, event, failureType, failureReason)
+	}
 	defer s.mu.Unlock()
 
 	payload, err := event.Serialize()
@@ -2479,7 +3179,7 @@ func (s *SQLiteStorage) MoveToDLQ(ctx context.Context, event *events.CanonicalEv
 		devID = s.deviceID
 	}
 	if genID == "" {
-		genID = s.streamGenerationID
+		genID = s.currentStreamGenerationID()
 	}
 	evRefsSat, err := s.moveRawToDLQLocked(ctx, event.EventID, devID, genID, event.SeqNo, string(payload), failureType, failureReason)
 	if err == nil && evRefsSat {

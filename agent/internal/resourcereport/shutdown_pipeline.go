@@ -120,6 +120,16 @@ func ExecuteShutdown(params ShutdownParams) error {
 			shutdownErrors = append(shutdownErrors, fmt.Errorf("external loss flush: %w", err))
 		}
 	}
+	if !isNilValue(params.Storage) {
+		if gwCtrl, ok := params.Storage.(storage.GroupWriterController); ok && gwCtrl.WriterEnabled() {
+			flushCtx, cancelFlush := context.WithTimeout(context.Background(), DefaultRetentionReadinessTimeout)
+			if err := gwCtrl.FlushGroupWriter(flushCtx); err != nil {
+				log.Printf("ERROR: [Shutdown] Pre-storage group writer flush failed: %v", err)
+				shutdownErrors = append(shutdownErrors, fmt.Errorf("group writer flush: %w", err))
+			}
+			cancelFlush()
+		}
+	}
 
 	// 6. Check drain deadline timer
 	if params.ShutdownCoord != nil && params.ShutdownCoord.TimerFired() {
@@ -188,11 +198,23 @@ func ExecuteShutdown(params ShutdownParams) error {
 
 		var qAcc QueueAccountingSummary
 		if params.EventQueue != nil {
+			qWait := params.EventQueue.QueueWaitMetrics()
 			qAcc = QueueAccountingSummary{
 				AdapterBlockedEnqueueAttemptsTotal: params.EventQueue.AdapterBlockedEnqueueAttemptsTotal(),
 				BlockedEnqueueAttemptsTotal:        params.EventQueue.BlockedEnqueueAttemptsTotal(),
 				PressureEpisodesTotal:              params.EventQueue.PressureEpisodesTotal(),
 				TimeSpentFullSeconds:               params.EventQueue.TimeSpentFullSeconds(),
+				QueueWaitAvgMS:                     qWait.AvgWaitMS,
+				QueueWaitMaxMS:                     qWait.MaxWaitMS,
+			}
+		}
+
+		if gwCtrl, ok := params.Storage.(storage.GroupWriterController); ok && !isNilValue(params.Storage) {
+			storageSnap.WriterMode = gwCtrl.WriterMode()
+			diag := gwCtrl.WriterDiagnostics()
+			if diag.Enabled || diag.ShutdownAttempted || diag.CommitCount > 0 {
+				diagCopy := diag
+				storageSnap.GroupWriter = &diagCopy
 			}
 		}
 
@@ -220,6 +242,15 @@ func ExecuteShutdown(params ShutdownParams) error {
 		if err := params.Storage.Close(); err != nil {
 			log.Printf("ERROR: [Shutdown] Failed to close storage: %v", err)
 			shutdownErrors = append(shutdownErrors, fmt.Errorf("storage close: %w", err))
+		}
+		if finalAccounting != nil {
+			if gwCtrl, ok := params.Storage.(storage.GroupWriterController); ok {
+				diag := gwCtrl.WriterDiagnostics()
+				if diag.Enabled || diag.ShutdownAttempted || diag.CommitCount > 0 {
+					diagCopy := diag
+					finalAccounting.Storage.GroupWriter = &diagCopy
+				}
+			}
 		}
 	}
 

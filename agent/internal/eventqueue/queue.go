@@ -20,14 +20,23 @@ var (
 )
 
 type item struct {
-	event      *events.CanonicalEvent
-	enqueuedAt time.Time
+	event       *events.CanonicalEvent
+	enqueuedAt  time.Time
+	submittedAt time.Time
 }
 
 type enqueueWaiter struct {
-	ev    *events.CanonicalEvent
-	ready chan struct{}
-	err   error
+	ev          *events.CanonicalEvent
+	ready       chan struct{}
+	err         error
+	submittedAt time.Time
+}
+
+// QueueWaitStats reports EventQueue dwell latency separately from downstream batching delays.
+type QueueWaitStats struct {
+	DequeuedCount uint64  `json:"dequeued_count"`
+	AvgWaitMS     float64 `json:"avg_wait_ms"`
+	MaxWaitMS     float64 `json:"max_wait_ms"`
 }
 
 // EventQueue is an instrumented, bounded FIFO queue with a fixed-size ring buffer and a bounded admission queue.
@@ -74,6 +83,9 @@ type EventQueue struct {
 	pressureEpisodes       atomic.Uint64
 	timeSpentFull          time.Duration
 	fullStartTime          time.Time
+	queueWaitCount         uint64
+	queueWaitTotalNS       int64
+	maxQueueWaitNS         int64
 	pressureHook           func(urgent bool)
 	pressureLevel          int
 }
@@ -136,10 +148,12 @@ func (q *EventQueue) Enqueue(ctx context.Context, ev *events.CanonicalEvent) err
 
 	// If capacity is available and no previous waiters are queued:
 	if q.count < q.capacity && len(q.waiters) == 0 {
+		now := time.Now()
 		wasEmpty := (q.count == 0)
 		q.ring[q.tail] = item{
-			event:      ev,
-			enqueuedAt: time.Now(),
+			event:       ev,
+			enqueuedAt:  now,
+			submittedAt: now,
 		}
 		q.tail = (q.tail + 1) % q.capacity
 		q.count++
@@ -171,8 +185,9 @@ func (q *EventQueue) Enqueue(ctx context.Context, ev *events.CanonicalEvent) err
 	q.blockedEnqueueAttempts.Add(1)
 
 	w := &enqueueWaiter{
-		ev:    ev,
-		ready: make(chan struct{}),
+		ev:          ev,
+		ready:       make(chan struct{}),
+		submittedAt: time.Now(),
 	}
 	q.waiters = append(q.waiters, w)
 	q.mu.Unlock()
@@ -215,10 +230,12 @@ func (q *EventQueue) TryEnqueue(ev *events.CanonicalEvent) (bool, error) {
 		return false, ErrQueueClosed
 	}
 	if q.count < q.capacity && len(q.waiters) == 0 {
+		now := time.Now()
 		wasEmpty := (q.count == 0)
 		q.ring[q.tail] = item{
-			event:      ev,
-			enqueuedAt: time.Now(),
+			event:       ev,
+			enqueuedAt:  now,
+			submittedAt: now,
 		}
 		q.tail = (q.tail + 1) % q.capacity
 		q.count++
@@ -377,6 +394,21 @@ func (q *EventQueue) TimeSpentFullSeconds() float64 {
 	return spent.Seconds()
 }
 
+// QueueWaitMetrics returns cumulative EventQueue wait timing (measured from submission to handoff).
+func (q *EventQueue) QueueWaitMetrics() QueueWaitStats {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var avgMS float64
+	if q.queueWaitCount > 0 {
+		avgMS = (float64(q.queueWaitTotalNS) / float64(q.queueWaitCount)) / float64(time.Millisecond)
+	}
+	return QueueWaitStats{
+		DequeuedCount: q.queueWaitCount,
+		AvgWaitMS:     avgMS,
+		MaxWaitMS:     float64(q.maxQueueWaitNS) / float64(time.Millisecond),
+	}
+}
+
 // AdapterHeldEvent returns the event currently held by the input adapter awaiting admission, if any.
 func (q *EventQueue) AdapterHeldEvent() *events.CanonicalEvent {
 	q.mu.Lock()
@@ -399,8 +431,8 @@ func (q *EventQueue) SetAdapterBlockedHook(fn func(ev *events.CanonicalEvent)) {
 }
 
 // SetPressureHook registers a non-blocking callback invoked strictly after q.mu
-// is released when queue saturation crosses >=70% / >=90% / 100% upward (urgent=true)
-// or recovers below 65% (urgent=false).
+// is released when queue saturation crosses >=70% warning (urgent=false),
+// >=90% / 100% critical (urgent=true), or recovers below 65% (urgent=false).
 func (q *EventQueue) SetPressureHook(fn func(urgent bool)) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -422,7 +454,7 @@ func (q *EventQueue) evaluatePressureEdgeLocked() (func(urgent bool), bool, bool
 	case sat >= 0.70:
 		if q.pressureLevel < 1 {
 			q.pressureLevel = 1
-			return hook, hook != nil, true
+			return hook, hook != nil, false
 		}
 	case sat < 0.65:
 		if q.pressureLevel > 0 {
@@ -460,10 +492,12 @@ func (q *EventQueue) enqueueFromAdapter(ev *events.CanonicalEvent) error {
 
 	// 1. If capacity is immediately available and no previous waiters exist:
 	if q.count < q.capacity && len(q.waiters) == 0 {
+		now := time.Now()
 		wasEmpty := (q.count == 0)
 		q.ring[q.tail] = item{
-			event:      ev,
-			enqueuedAt: time.Now(),
+			event:       ev,
+			enqueuedAt:  now,
+			submittedAt: now,
 		}
 		q.tail = (q.tail + 1) % q.capacity
 		q.count++
@@ -502,10 +536,12 @@ func (q *EventQueue) enqueueFromAdapter(ev *events.CanonicalEvent) error {
 
 	// If capacity is available in ring and no prior waiters exist:
 	if q.count < q.capacity && len(q.waiters) == 0 {
+		now := time.Now()
 		wasEmpty := (q.count == 0)
 		q.ring[q.tail] = item{
-			event:      ev,
-			enqueuedAt: time.Now(),
+			event:       ev,
+			enqueuedAt:  now,
+			submittedAt: now,
 		}
 		q.tail = (q.tail + 1) % q.capacity
 		q.count++
@@ -529,8 +565,9 @@ func (q *EventQueue) enqueueFromAdapter(ev *events.CanonicalEvent) error {
 
 	// Waiter slot available: enter waiter queue
 	w := &enqueueWaiter{
-		ev:    ev,
-		ready: make(chan struct{}),
+		ev:          ev,
+		ready:       make(chan struct{}),
+		submittedAt: time.Now(),
 	}
 	q.waiters = append(q.waiters, w)
 	q.adapterHeldEvent = nil
@@ -555,13 +592,29 @@ func (q *EventQueue) outPump() {
 			return
 		}
 
-		headEv := q.ring[q.head].event
+		headItem := q.ring[q.head]
+		headEv := headItem.event
 		q.mu.Unlock()
 
 		// Deliver to outCh without holding queue lock
 		q.outCh <- headEv
 
 		q.mu.Lock()
+		waitStart := headItem.submittedAt
+		if waitStart.IsZero() {
+			waitStart = headItem.enqueuedAt
+		}
+		if !waitStart.IsZero() {
+			waitNS := time.Since(waitStart).Nanoseconds()
+			if waitNS < 0 {
+				waitNS = 0
+			}
+			q.queueWaitCount++
+			q.queueWaitTotalNS += waitNS
+			if waitNS > q.maxQueueWaitNS {
+				q.maxQueueWaitNS = waitNS
+			}
+		}
 		q.ring[q.head] = item{} // Zero out reference for GC
 		q.head = (q.head + 1) % q.capacity
 		wasFull := (q.count == q.capacity)
@@ -576,9 +629,14 @@ func (q *EventQueue) outPump() {
 			w := q.waiters[0]
 			q.waiters = q.waiters[1:]
 
+			subAt := w.submittedAt
+			if subAt.IsZero() {
+				subAt = time.Now()
+			}
 			q.ring[q.tail] = item{
-				event:      w.ev,
-				enqueuedAt: time.Now(),
+				event:       w.ev,
+				enqueuedAt:  time.Now(),
+				submittedAt: subAt,
 			}
 			q.tail = (q.tail + 1) % q.capacity
 			q.count++

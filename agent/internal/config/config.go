@@ -11,14 +11,15 @@ import (
 )
 
 type Config struct {
-	APIAddr           string   `json:"api_addr"`
-	TenantID          string   `json:"tenant_id"`
-	SiteID            string   `json:"site_id"`
-	ProcessInterval   string   `json:"process_interval,omitempty"`
-	InventoryInterval string   `json:"inventory_interval,omitempty"`
-	NetworkInterval   string   `json:"network_interval,omitempty"`
-	MonitorPaths      []string `json:"monitor_paths,omitempty"`
-	RulesDir          string   `json:"rules_dir,omitempty"`
+	APIAddr                  string   `json:"api_addr"`
+	TenantID                 string   `json:"tenant_id"`
+	SiteID                   string   `json:"site_id"`
+	ProcessInterval          string   `json:"process_interval,omitempty"`
+	InventoryInterval        string   `json:"inventory_interval,omitempty"`
+	NetworkInterval          string   `json:"network_interval,omitempty"`
+	MonitorPaths             []string `json:"monitor_paths,omitempty"`
+	RulesDir                 string   `json:"rules_dir,omitempty"`
+	SQLiteGroupWriterEnabled bool     `json:"sqlite_group_writer_enabled,omitempty"`
 }
 
 func Load(path string) (*Config, error) {

@@ -1,0 +1,85 @@
+{
+  "run_id": "run_20261211_140349",
+  "outcome": "FAILED",
+  "failure_reason": "endpoint.exe failed in idle scenario",
+  "error_message": "command 'C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReports3550994554\\002\\endpoint.exe -config=C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\\001\\agent.json -identity=C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\\001\\identity.json -measure-report=C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\\001\\report_idle.json -measure-profile=windows-smoke-idle -measure-duration=3s -measure-interval=1s' in C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\\001 timed out after 13s: context deadline exceeded\nOutput:\n2026/12/11 19:33:59 Starting Endpoint Agent Alpha...\n2026/12/11 19:33:59 Device Identity: 67537481-b403-4a81-818e-af78f9915e4e (stream_generation_id=79706c0a-c1ff-4065-9bde-b3b8c2dfff09)\n2026/12/11 19:33:59 Production detection engine initialized with 1 active deterministic rules\n2026/12/11 19:33:59 [Resource Governor] Status: Collector adaptation subsystem wired. Startup step (ready=false evaluated=false storageState=UNCONFIGURED). Normal mode uses Design 3 coalesced supervisor (StorageBudgetBytes=0).\n2026/12/11 19:33:59 Starting bounded measurement mode (duration: 3s, interval: 1s, report: \"C:\\\\Users\\\\SAKSHA~1\\\\AppData\\\\Local\\\\Temp\\\\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\\\\001\\\\report_idle.json\")...\n2026/12/11 19:33:59 Starting Process Collector...\n2026/12/11 19:33:59 Starting Filesystem Collector...\n2026/12/11 19:33:59 Filesystem collector: watching path C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\\001\\watched\n2026/12/11 19:33:59 Starting Inventory Collector...\n2026/12/11 19:33:59 Starting Network Collector...\n2026/12/11 19:33:59 Starting USB Collector...\n2026/12/11 19:33:59 Internal pipeline received health signal: Type=governor_storage_readiness State=UNCONFIGURED Message=governor storage readiness state=UNCONFIGURED blocked=true: storage budget is unconfigured or unresolved\n2026/12/11 19:33:59 [MEASUREMENT SAMPLE #1] state=NORMAL cpu={0 true} rss={14581760 true} storage={477736 true} queue={0 true} oldestAge={0 false} network=UNKNOWN\n2026/12/11 19:33:59 Internal pipeline received health signal: Type=heartbeat\n2026/12/11 19:34:00 [MEASUREMENT SAMPLE #2] state=NORMAL cpu={0.6832437242400717 true} rss={77144064 true} storage={729056 true} queue={0 true} oldestAge={0 false} network=ONLINE\n2026/12/11 19:34:01 [MEASUREMENT SAMPLE #3] state=NORMAL cpu={0 true} rss={77148160 true} storage={729056 true} queue={0 true} oldestAge={0 false} network=ONLINE\n2026/12/11 19:34:02 [MEASUREMENT SAMPLING COMPLETE] Total samples: 3, Final state: NORMAL, Transitions: 0\n2026/12/11 19:34:02 [MEASUREMENT RUNNER] Duration (3s) reached. Requesting shared endpoint shutdown...\n2026/12/11 19:34:02 Endpoint Agent shutdown initiated (MEASUREMENT_COMPLETE)...\n2026/12/11 19:34:02 Endpoint Agent shutdown sequence initiated.\n",
+  "timestamp_utc": "2026-12-11T14:04:12Z",
+  "source_boundary_checks": [
+    {
+      "checkpoint": "pre-compilation",
+      "timestamp_utc": "2026-12-11T14:03:49Z",
+      "revision": "4be3ea8c2131bbf09100bad256ea60831bf23a14",
+      "dirty": true,
+      "valid": true,
+      "status_notes": "uncommitted changes detected:\nM agent/cmd/endpoint/main.go\n M agent/cmd/qualify/main.go\n M agent/internal/eventqueue/queue.go\n M agent/internal/eventqueue/queue_test.go\n M agent/internal/governor/coordinator.go\n M agent/internal/governor/governor.go\n M agent/internal/governor/metrics.go\n M agent/internal/governor/supervisor.go\n M agent/internal/governor/supervisor_integration_test.go\n M agent/internal/health/health.go\n M agent/internal/qualification/cgroup.go\n M agent/internal/qualification/harness.go\n M agent/internal/qualification/harness_test.go\n M docs/context/CURRENT_STATE.md\n M docs/context/ROADMAP_CONTEXT.md\n?? agent/cmd/qualify_proto/\n?? agent/internal/batchproto/\n?? agent/internal/detection/closed_loop_yarax_test.go\n?? agent/internal/detection/timer_30s_yarax_qualification_test.go\n?? agent/internal/governor/audit_reliability_test.go\n?? agent/internal/governor/timer_30s_qualification_test.go\n?? agent/internal/integration/closed_loop_governor_test.go\n?? docs/decisions/PHASE4_3_7_SQLITE_BATCHING_DESIGN.md\n?? docs/evidence/phase4/phase_4_3_6_closed_loop_qualification.md\n?? docs/evidence/phase4/phase_4_3_7_sqlite_batching_evidence.md"
+    },
+    {
+      "checkpoint": "post-compilation",
+      "timestamp_utc": "2026-12-11T14:03:59Z",
+      "revision": "4be3ea8c2131bbf09100bad256ea60831bf23a14",
+      "dirty": true,
+      "valid": true,
+      "status_notes": "uncommitted changes detected:\nM agent/cmd/endpoint/main.go\n M agent/cmd/qualify/main.go\n M agent/internal/eventqueue/queue.go\n M agent/internal/eventqueue/queue_test.go\n M agent/internal/governor/coordinator.go\n M agent/internal/governor/governor.go\n M agent/internal/governor/metrics.go\n M agent/internal/governor/supervisor.go\n M agent/internal/governor/supervisor_integration_test.go\n M agent/internal/health/health.go\n M agent/internal/qualification/cgroup.go\n M agent/internal/qualification/harness.go\n M agent/internal/qualification/harness_test.go\n M docs/context/CURRENT_STATE.md\n M docs/context/ROADMAP_CONTEXT.md\n?? agent/cmd/qualify_proto/\n?? agent/internal/batchproto/\n?? agent/internal/detection/closed_loop_yarax_test.go\n?? agent/internal/detection/timer_30s_yarax_qualification_test.go\n?? agent/internal/governor/audit_reliability_test.go\n?? agent/internal/governor/timer_30s_qualification_test.go\n?? agent/internal/integration/closed_loop_governor_test.go\n?? docs/decisions/PHASE4_3_7_SQLITE_BATCHING_DESIGN.md\n?? docs/evidence/phase4/phase_4_3_6_closed_loop_qualification.md\n?? docs/evidence/phase4/phase_4_3_7_sqlite_batching_evidence.md"
+    }
+  ],
+  "executed_commands": [
+    {
+      "command": "go",
+      "args": [
+        "build",
+        "-v",
+        "-o",
+        "C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReports3550994554\\002\\endpoint.exe",
+        "./agent/cmd/endpoint"
+      ],
+      "working_dir": "C:\\Users\\SAKSHAM SHAHA\\Desktop\\Projects\\P2 cyber ot soc",
+      "timeout": 90000000000,
+      "duration_ms": 8915,
+      "outcome": "SUCCESS",
+      "process_started": true,
+      "exit_code": 0,
+      "stderr": "redcyberfox/agent/cmd/endpoint\n",
+      "combined_output": "redcyberfox/agent/cmd/endpoint\n",
+      "truncated": false
+    },
+    {
+      "command": "go",
+      "args": [
+        "version",
+        "-m",
+        "C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReports3550994554\\002\\endpoint.exe"
+      ],
+      "working_dir": "C:\\Users\\SAKSHAM SHAHA\\Desktop\\Projects\\P2 cyber ot soc",
+      "timeout": 30000000000,
+      "duration_ms": 372,
+      "outcome": "SUCCESS",
+      "process_started": true,
+      "exit_code": 0,
+      "stdout": "C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReports3550994554\\002\\endpoint.exe: go1.27.1\n\tpath\tredcyberfox/agent/cmd/endpoint\n\tmod\tredcyberfox\tv0.0.0-20261209141328-4be3ea8c2131+dirty\t\n\tdep\tgithub.com/VirusTotal/yara-x/go\tv1.20.0\th1:pfemcgfP1cF9IN9w9jODZSGhzpndZjAxLsYp0WDZucA=\n\tdep\tgithub.com/dustin/go-humanize\tv1.0.1\th1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=\n\tdep\tgithub.com/fsnotify/fsnotify\tv1.10.1\th1:b0/UzAf9yR5rhf3RPm9gf3ehBPpf0oZKIjtpKrx59Ho=\n\tdep\tgithub.com/google/uuid\tv1.6.0\th1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=\n\tdep\tgithub.com/mattn/go-isatty\tv0.0.24\th1:tGZZoVgT/KiqK1c8ocVLeDS8BSWMRd47J3Lbz7vsReI=\n\tdep\tgithub.com/ncruces/go-strftime\tv1.0.0\th1:HMFp8mLCTPp341M/ZnA4qaf7ZlsbTc+miZjCLOFAw7w=\n\tdep\tgithub.com/remyoudompheng/bigfft\tv0.0.0-20230129092748-24d4a6f8daec\th1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=\n\tdep\tgolang.org/x/sys\tv0.47.0\th1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=\n\tdep\tgoogle.golang.org/protobuf\tv1.33.0\th1:uNO2rsAINq/JlFpSdYEKIZ0uKD/R9cpdv0T+yoGwGmI=\n\tdep\tmodernc.org/libc\tv1.74.4\th1:fX1Omw4o2/1C2iRkkIsrQTasJQldLhRmuPreXLoWs9k=\n\tdep\tmodernc.org/mathutil\tv1.7.1\th1:GCZVGXdaN8gTqB1Mf/usp1Y/hSqgI2vAGGP4jZMCxOU=\n\tdep\tmodernc.org/memory\tv1.11.0\th1:o4QC8aMQzmcwCK3t3Ux/ZHmwFPzE6hf2Y5LbkRs+hbI=\n\tdep\tmodernc.org/sqlite\tv1.57.0\th1:qNQP6xnx5M0ISNtlnxoOX0+cD5bJ0/gr9aMmndFczzg=\n\tbuild\t-buildmode=exe\n\tbuild\t-compiler=gc\n\tbuild\tDefaultGODEBUG=tracebacklabels=0,x509sslcertoverrideplatform=0\n\tbuild\tCGO_ENABLED=1\n\tbuild\tCGO_CFLAGS=\n\tbuild\tCGO_CPPFLAGS=\n\tbuild\tCGO_CXXFLAGS=\n\tbuild\tCGO_LDFLAGS=\n\tbuild\tGOARCH=amd64\n\tbuild\tGOOS=windows\n\tbuild\tGOAMD64=v1\n\tbuild\tvcs=git\n\tbuild\tvcs.revision=4be3ea8c2131bbf09100bad256ea60831bf23a14\n\tbuild\tvcs.time=2026-12-09T14:13:28Z\n\tbuild\tvcs.modified=true\n",
+      "combined_output": "C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReports3550994554\\002\\endpoint.exe: go1.27.1\n\tpath\tredcyberfox/agent/cmd/endpoint\n\tmod\tredcyberfox\tv0.0.0-20261209141328-4be3ea8c2131+dirty\t\n\tdep\tgithub.com/VirusTotal/yara-x/go\tv1.20.0\th1:pfemcgfP1cF9IN9w9jODZSGhzpndZjAxLsYp0WDZucA=\n\tdep\tgithub.com/dustin/go-humanize\tv1.0.1\th1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=\n\tdep\tgithub.com/fsnotify/fsnotify\tv1.10.1\th1:b0/UzAf9yR5rhf3RPm9gf3ehBPpf0oZKIjtpKrx59Ho=\n\tdep\tgithub.com/google/uuid\tv1.6.0\th1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=\n\tdep\tgithub.com/mattn/go-isatty\tv0.0.24\th1:tGZZoVgT/KiqK1c8ocVLeDS8BSWMRd47J3Lbz7vsReI=\n\tdep\tgithub.com/ncruces/go-strftime\tv1.0.0\th1:HMFp8mLCTPp341M/ZnA4qaf7ZlsbTc+miZjCLOFAw7w=\n\tdep\tgithub.com/remyoudompheng/bigfft\tv0.0.0-20230129092748-24d4a6f8daec\th1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=\n\tdep\tgolang.org/x/sys\tv0.47.0\th1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=\n\tdep\tgoogle.golang.org/protobuf\tv1.33.0\th1:uNO2rsAINq/JlFpSdYEKIZ0uKD/R9cpdv0T+yoGwGmI=\n\tdep\tmodernc.org/libc\tv1.74.4\th1:fX1Omw4o2/1C2iRkkIsrQTasJQldLhRmuPreXLoWs9k=\n\tdep\tmodernc.org/mathutil\tv1.7.1\th1:GCZVGXdaN8gTqB1Mf/usp1Y/hSqgI2vAGGP4jZMCxOU=\n\tdep\tmodernc.org/memory\tv1.11.0\th1:o4QC8aMQzmcwCK3t3Ux/ZHmwFPzE6hf2Y5LbkRs+hbI=\n\tdep\tmodernc.org/sqlite\tv1.57.0\th1:qNQP6xnx5M0ISNtlnxoOX0+cD5bJ0/gr9aMmndFczzg=\n\tbuild\t-buildmode=exe\n\tbuild\t-compiler=gc\n\tbuild\tDefaultGODEBUG=tracebacklabels=0,x509sslcertoverrideplatform=0\n\tbuild\tCGO_ENABLED=1\n\tbuild\tCGO_CFLAGS=\n\tbuild\tCGO_CPPFLAGS=\n\tbuild\tCGO_CXXFLAGS=\n\tbuild\tCGO_LDFLAGS=\n\tbuild\tGOARCH=amd64\n\tbuild\tGOOS=windows\n\tbuild\tGOAMD64=v1\n\tbuild\tvcs=git\n\tbuild\tvcs.revision=4be3ea8c2131bbf09100bad256ea60831bf23a14\n\tbuild\tvcs.time=2026-12-09T14:13:28Z\n\tbuild\tvcs.modified=true\n",
+      "truncated": false
+    },
+    {
+      "command": "C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReports3550994554\\002\\endpoint.exe",
+      "args": [
+        "-config=C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\\001\\agent.json",
+        "-identity=C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\\001\\identity.json",
+        "-measure-report=C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\\001\\report_idle.json",
+        "-measure-profile=windows-smoke-idle",
+        "-measure-duration=3s",
+        "-measure-interval=1s"
+      ],
+      "working_dir": "C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\\001",
+      "timeout": 13000000000,
+      "duration_ms": 13034,
+      "outcome": "TIMEOUT",
+      "process_started": true,
+      "exit_code": 1,
+      "stderr": "2026/12/11 19:33:59 Starting Endpoint Agent Alpha...\n2026/12/11 19:33:59 Device Identity: 67537481-b403-4a81-818e-af78f9915e4e (stream_generation_id=79706c0a-c1ff-4065-9bde-b3b8c2dfff09)\n2026/12/11 19:33:59 Production detection engine initialized with 1 active deterministic rules\n2026/12/11 19:33:59 [Resource Governor] Status: Collector adaptation subsystem wired. Startup step (ready=false evaluated=false storageState=UNCONFIGURED). Normal mode uses Design 3 coalesced supervisor (StorageBudgetBytes=0).\n2026/12/11 19:33:59 Starting bounded measurement mode (duration: 3s, interval: 1s, report: \"C:\\\\Users\\\\SAKSHA~1\\\\AppData\\\\Local\\\\Temp\\\\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\\\\001\\\\report_idle.json\")...\n2026/12/11 19:33:59 Starting Process Collector...\n2026/12/11 19:33:59 Starting Filesystem Collector...\n2026/12/11 19:33:59 Filesystem collector: watching path C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\\001\\watched\n2026/12/11 19:33:59 Starting Inventory Collector...\n2026/12/11 19:33:59 Starting Network Collector...\n2026/12/11 19:33:59 Starting USB Collector...\n2026/12/11 19:33:59 Internal pipeline received health signal: Type=governor_storage_readiness State=UNCONFIGURED Message=governor storage readiness state=UNCONFIGURED blocked=true: storage budget is unconfigured or unresolved\n2026/12/11 19:33:59 [MEASUREMENT SAMPLE #1] state=NORMAL cpu={0 true} rss={14581760 true} storage={477736 true} queue={0 true} oldestAge={0 false} network=UNKNOWN\n2026/12/11 19:33:59 Internal pipeline received health signal: Type=heartbeat\n2026/12/11 19:34:00 [MEASUREMENT SAMPLE #2] state=NORMAL cpu={0.6832437242400717 true} rss={77144064 true} storage={729056 true} queue={0 true} oldestAge={0 false} network=ONLINE\n2026/12/11 19:34:01 [MEASUREMENT SAMPLE #3] state=NORMAL cpu={0 true} rss={77148160 true} storage={729056 true} queue={0 true} oldestAge={0 false} network=ONLINE\n2026/12/11 19:34:02 [MEASUREMENT SAMPLING COMPLETE] Total samples: 3, Final state: NORMAL, Transitions: 0\n2026/12/11 19:34:02 [MEASUREMENT RUNNER] Duration (3s) reached. Requesting shared endpoint shutdown...\n2026/12/11 19:34:02 Endpoint Agent shutdown initiated (MEASUREMENT_COMPLETE)...\n2026/12/11 19:34:02 Endpoint Agent shutdown sequence initiated.\n",
+      "combined_output": "2026/12/11 19:33:59 Starting Endpoint Agent Alpha...\n2026/12/11 19:33:59 Device Identity: 67537481-b403-4a81-818e-af78f9915e4e (stream_generation_id=79706c0a-c1ff-4065-9bde-b3b8c2dfff09)\n2026/12/11 19:33:59 Production detection engine initialized with 1 active deterministic rules\n2026/12/11 19:33:59 [Resource Governor] Status: Collector adaptation subsystem wired. Startup step (ready=false evaluated=false storageState=UNCONFIGURED). Normal mode uses Design 3 coalesced supervisor (StorageBudgetBytes=0).\n2026/12/11 19:33:59 Starting bounded measurement mode (duration: 3s, interval: 1s, report: \"C:\\\\Users\\\\SAKSHA~1\\\\AppData\\\\Local\\\\Temp\\\\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\\\\001\\\\report_idle.json\")...\n2026/12/11 19:33:59 Starting Process Collector...\n2026/12/11 19:33:59 Starting Filesystem Collector...\n2026/12/11 19:33:59 Filesystem collector: watching path C:\\Users\\SAKSHA~1\\AppData\\Local\\Temp\\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\\001\\watched\n2026/12/11 19:33:59 Starting Inventory Collector...\n2026/12/11 19:33:59 Starting Network Collector...\n2026/12/11 19:33:59 Starting USB Collector...\n2026/12/11 19:33:59 Internal pipeline received health signal: Type=governor_storage_readiness State=UNCONFIGURED Message=governor storage readiness state=UNCONFIGURED blocked=true: storage budget is unconfigured or unresolved\n2026/12/11 19:33:59 [MEASUREMENT SAMPLE #1] state=NORMAL cpu={0 true} rss={14581760 true} storage={477736 true} queue={0 true} oldestAge={0 false} network=UNKNOWN\n2026/12/11 19:33:59 Internal pipeline received health signal: Type=heartbeat\n2026/12/11 19:34:00 [MEASUREMENT SAMPLE #2] state=NORMAL cpu={0.6832437242400717 true} rss={77144064 true} storage={729056 true} queue={0 true} oldestAge={0 false} network=ONLINE\n2026/12/11 19:34:01 [MEASUREMENT SAMPLE #3] state=NORMAL cpu={0 true} rss={77148160 true} storage={729056 true} queue={0 true} oldestAge={0 false} network=ONLINE\n2026/12/11 19:34:02 [MEASUREMENT SAMPLING COMPLETE] Total samples: 3, Final state: NORMAL, Transitions: 0\n2026/12/11 19:34:02 [MEASUREMENT RUNNER] Duration (3s) reached. Requesting shared endpoint shutdown...\n2026/12/11 19:34:02 Endpoint Agent shutdown initiated (MEASUREMENT_COMPLETE)...\n2026/12/11 19:34:02 Endpoint Agent shutdown sequence initiated.\n",
+      "truncated": false,
+      "error_message": "command timed out after 13s"
+    }
+  ],
+  "partial_reports": null
+}

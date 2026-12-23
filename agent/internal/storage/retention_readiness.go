@@ -1076,7 +1076,7 @@ func (s *SQLiteStorage) inspectRetentionReadinessLocked(
 	return &RetentionReadinessReport{
 		TenantScope:           tenantFilter,
 		DeviceID:              s.deviceID,
-		StreamGenerationID:    s.streamGenerationID,
+		StreamGenerationID:    s.currentStreamGenerationID(),
 		PolicyConfigured:      statusCfg.IsCompactionEnabled(),
 		Policy:                statusCfg,
 		LiveCompactionActive:  s.statusRetention.IsCompactionEnabled(),

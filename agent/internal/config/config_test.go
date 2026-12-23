@@ -88,3 +88,32 @@ func TestConfigValidRulesDir(t *testing.T) {
 		t.Fatalf("expected valid config with rules_dir to pass, got: %v", err)
 	}
 }
+
+func TestConfigSQLiteGroupWriterDefaultsFalseAndOptIn(t *testing.T) {
+	tempDir := t.TempDir()
+	cfgPath := filepath.Join(tempDir, "agent.json")
+
+	// Omitted field strictly defaults to false (Decision A).
+	if err := os.WriteFile(cfgPath, []byte(`{"api_addr":"http://localhost:8081","tenant_id":"t-1","site_id":"s-1"}`), 0600); err != nil {
+		t.Fatalf("write default config: %v", err)
+	}
+	cfgDefault, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load default config: %v", err)
+	}
+	if cfgDefault.SQLiteGroupWriterEnabled {
+		t.Fatalf("expected SQLiteGroupWriterEnabled to default false when omitted")
+	}
+
+	// Explicit true opt-in parses cleanly.
+	if err := os.WriteFile(cfgPath, []byte(`{"api_addr":"http://localhost:8081","tenant_id":"t-1","site_id":"s-1","sqlite_group_writer_enabled":true}`), 0600); err != nil {
+		t.Fatalf("write opt-in config: %v", err)
+	}
+	cfgEnabled, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load opt-in config: %v", err)
+	}
+	if !cfgEnabled.SQLiteGroupWriterEnabled {
+		t.Fatalf("expected SQLiteGroupWriterEnabled true when explicitly configured")
+	}
+}

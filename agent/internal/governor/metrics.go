@@ -59,6 +59,10 @@ type MetricsSnapshot struct {
 	// Naming note: This field retains the name DiskWritePressureBytesSec for API/schema compatibility,
 	// but it measures the agent process's observed write-I/O rate, NOT physical disk saturation or host disk pressure.
 	DiskWritePressureBytesSec ValidFloat64
+	StorageState              StorageEvaluationState
+	StorageBlocked            bool
+	StorageHealthError        string
+	TelemetryDegraded         bool
 
 	EventsAggregatedTotal map[EventCategory]uint64
 	EventsDroppedTotal    map[EventCategory]uint64
@@ -86,6 +90,9 @@ type GovernorMetrics struct {
 
 	diskStorageUsedBytes         ValidUint64
 	diskWritePressureBytesPerSec ValidFloat64
+	storageState                 StorageEvaluationState
+	storageBlocked               bool
+	storageHealthError           string
 
 	eventsAggregatedTotal map[EventCategory]uint64
 	eventsDroppedTotal    map[EventCategory]uint64
@@ -178,6 +185,21 @@ func (m *GovernorMetrics) UpdateDisk(used ValidUint64, writePressure ValidFloat6
 	return nil
 }
 
+// UpdateStorageStatus records the four-state storage readiness classification
+// alongside diagnostic error context so missing/unconfigured storage never
+// silently presents telemetry as healthy.
+func (m *GovernorMetrics) UpdateStorageStatus(state StorageEvaluationState, blocked bool, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.storageState = state
+	m.storageBlocked = blocked
+	if err != nil {
+		m.storageHealthError = err.Error()
+	} else {
+		m.storageHealthError = ""
+	}
+}
+
 func (m *GovernorMetrics) RecordTransition(tr Transition) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -226,6 +248,10 @@ func (m *GovernorMetrics) Snapshot() MetricsSnapshot {
 		QueueCapacityCount:         m.queueCapacityCount,
 		DiskStorageUsedBytes:       m.diskStorageUsedBytes,
 		DiskWritePressureBytesSec:  m.diskWritePressureBytesPerSec,
+		StorageState:               m.storageState,
+		StorageBlocked:             m.storageBlocked,
+		StorageHealthError:         m.storageHealthError,
+		TelemetryDegraded:          m.storageBlocked || (m.cpuConfidence != "" && m.cpuConfidence != cgroup.CapacityKnown),
 		GovernorState:              m.currentState,
 		TotalStateTransitions:      m.totalStateTransitions,
 		LastTransitionTimestamp:    m.lastTransitionTimestamp,

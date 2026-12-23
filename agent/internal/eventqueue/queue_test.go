@@ -1013,9 +1013,9 @@ func TestEventQueue_PressureHookUnlockedAndHysteresis(t *testing.T) {
 	}
 
 	mu.Lock()
-	if len(edges) != 2 || !edges[0] || !edges[1] {
+	if len(edges) != 2 || edges[0] || !edges[1] {
 		mu.Unlock()
-		t.Fatalf("expected exactly two upward urgent edges (>=70%% and >=90%%/100%%), got %v (depths=%v)", edges, observedDepths)
+		t.Fatalf("expected edges [false (>=70%% warning), true (>=90%%/100%% critical)], got %v (depths=%v)", edges, observedDepths)
 	}
 	mu.Unlock()
 

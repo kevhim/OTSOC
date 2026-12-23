@@ -3,11 +3,14 @@ package governor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"reflect"
 	"sync"
 	"time"
 
 	"redcyberfox/agent/internal/cgroup"
+	"redcyberfox/agent/internal/health"
 )
 
 var (
@@ -55,13 +58,40 @@ type StepResult struct {
 // connectivity signals into the Governor and GovernorMetrics on demand.
 // It executes synchronously and contains no background goroutines, tickers, or hidden polling.
 type Coordinator struct {
-	mu          sync.Mutex
-	provider    OSResourceProvider
-	governor    *Governor
-	metrics     *GovernorMetrics
-	config      CoordinatorConfig
-	nowFunc     NowFunc
-	cpuInitDone bool
+	mu                     sync.Mutex
+	provider               OSResourceProvider
+	governor               *Governor
+	metrics                *GovernorMetrics
+	config                 CoordinatorConfig
+	nowFunc                NowFunc
+	cpuInitDone            bool
+	healthNotifier         health.Notifier
+	lastHealthCPUState     string
+	lastHealthStorageState StorageEvaluationState
+}
+
+// SetHealthNotifier attaches an optional non-blocking health notifier used to
+// report deduplicated CPU capacity confidence and storage readiness blind spots.
+func (c *Coordinator) SetHealthNotifier(n health.Notifier) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if isNilHealthNotifier(n) {
+		c.healthNotifier = nil
+		return
+	}
+	c.healthNotifier = n
+}
+
+func isNilHealthNotifier(n health.Notifier) bool {
+	if n == nil {
+		return true
+	}
+	v := reflect.ValueOf(n)
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	}
+	return false
 }
 
 // NewCoordinator creates a new deterministic integration coordinator.
@@ -137,7 +167,6 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	var result StepResult
 	var stepErr error
@@ -146,6 +175,17 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 	rawCPU, _, cpuErr := c.provider.SampleCPU(ctx)
 	rawMem, _, memErr := c.provider.SampleMemory(ctx)
 	rawUsedBytes, rawWriteBytesSec, _, storageErr := c.provider.SampleStorage(ctx)
+
+	// Guard against provider calls completing after context cancellation:
+	// never mutate metrics or trigger spurious fail-safe emergencies during shutdown cancellation.
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		result.Error = cancelErr
+		if c.governor != nil {
+			result.GovernorState = c.governor.CurrentState()
+		}
+		c.mu.Unlock()
+		return result, cancelErr
+	}
 
 	// 2. Resolve CPU measurement validity (Requirement 1 & 2)
 	var cpuMetric ValidFloat64
@@ -203,7 +243,9 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 	}
 
 	cpuCap := CPUCapacityMetadata{Confidence: cgroup.CapacityKnown}
+	hasCapProv := false
 	if capProv, ok := c.provider.(CPUCapacityProvider); ok {
+		hasCapProv = true
 		cpuCap = capProv.LastCPUCapacity()
 		if cpuCap.Confidence == "" {
 			cpuCap.Confidence = cgroup.CapacityUnknown
@@ -239,6 +281,7 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 	var storageMetricWrite ValidFloat64
 	var storageVal float64 = math.NaN()
 	var storageBlockRecovery bool
+	var storageDiagErr error
 
 	if storageErr != nil {
 		// If SampleStorage returns an error, both storage-used and write-I/O-rate metrics must be unavailable.
@@ -259,21 +302,24 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 		storageBlockRecovery = false
 		storageVal = math.NaN()
 		if spErr != nil {
-			stepErr = errors.Join(stepErr, spErr)
+			storageDiagErr = spErr
 		} else {
-			stepErr = errors.Join(stepErr, ErrMissingStorageBudget)
+			storageDiagErr = ErrMissingStorageBudget
 		}
+		stepErr = errors.Join(stepErr, storageDiagErr)
 	case storageErr != nil && errors.Is(storageErr, ErrMalformedStorageMetadata):
 		result.StorageBlocked = true
 		result.StorageState = StorageStateMalformed
 		result.StorageEvaluated = false
 		storageBlockRecovery = true
+		storageDiagErr = storageErr
 		storageVal = math.NaN()
 	case storageErr != nil:
 		result.StorageBlocked = true
 		result.StorageState = StorageStateMeasurementError
 		result.StorageEvaluated = false
 		storageBlockRecovery = true
+		storageDiagErr = storageErr
 		storageVal = math.NaN()
 	case !storageMetricUsed.Valid || spErr != nil || !storagePressure.Valid || math.IsNaN(storagePressure.Value) || math.IsInf(storagePressure.Value, 0) || storagePressure.Value < 0:
 		result.StorageBlocked = true
@@ -282,14 +328,16 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 		storageVal = math.NaN()
 		if storagePressure.Valid && (math.IsNaN(storagePressure.Value) || math.IsInf(storagePressure.Value, 0) || storagePressure.Value < 0) {
 			result.StorageState = StorageStateMalformed
-			stepErr = errors.Join(stepErr, ErrMalformedStorageMetadata)
+			storageDiagErr = ErrMalformedStorageMetadata
+			stepErr = errors.Join(stepErr, storageDiagErr)
 		} else {
 			result.StorageState = StorageStateUnavailable
 			if spErr != nil {
-				stepErr = errors.Join(stepErr, spErr)
+				storageDiagErr = spErr
 			} else {
-				stepErr = errors.Join(stepErr, ErrUnavailableStorage)
+				storageDiagErr = ErrUnavailableStorage
 			}
+			stepErr = errors.Join(stepErr, storageDiagErr)
 		}
 	default:
 		result.StorageBlocked = false
@@ -318,7 +366,12 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 
 	// 6. Feed metrics from the exact same validated measurement results (Requirement 2)
 	if c.metrics != nil {
-		if err := c.metrics.UpdateCPU(cpuMetric); err != nil {
+		cpuGaugeMetric := cpuMetric
+		if hasCapProv && cpuCap.Confidence == cgroup.CapacityUnknown {
+			// Never expose an unknown-denominator CPU sample in MetricsSnapshot as a valid healthy percentage.
+			cpuGaugeMetric = ValidFloat64{Valid: false}
+		}
+		if err := c.metrics.UpdateCPU(cpuGaugeMetric); err != nil {
 			stepErr = errors.Join(stepErr, err)
 		}
 		c.metrics.UpdateCPUCapacity(cpuCap)
@@ -326,6 +379,7 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 		if err := c.metrics.UpdateDisk(storageMetricUsed, storageMetricWrite); err != nil {
 			stepErr = errors.Join(stepErr, err)
 		}
+		c.metrics.UpdateStorageStatus(result.StorageState, result.StorageBlocked, storageDiagErr)
 		if err := c.metrics.UpdateQueue(queueDepthMetric, queueCapMetric, queueAgeMetric); err != nil {
 			stepErr = errors.Join(stepErr, err)
 		}
@@ -353,6 +407,9 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 		result.GovernorState = c.governor.CurrentState()
 	}
 
+	notifier := c.healthNotifier
+	pendingSignals := c.collectHealthSignalsLocked(notifier, hasCapProv, result, cpuCap, storageDiagErr)
+
 	// Determine readiness and evaluation:
 	// - cpuWarmup: not ready, wait for first baseline sample
 	// - !c.cpuInitDone (CPU API failed during init): not ready, do not evaluate
@@ -360,6 +417,8 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 	if !cpuFailSafe && (cpuWarmup || !c.cpuInitDone || memInvalid) {
 		result.Ready = false
 		result.Evaluated = false
+		c.mu.Unlock()
+		emitHealthSignals(notifier, pendingSignals)
 		return result, stepErr
 	}
 
@@ -397,5 +456,76 @@ func (c *Coordinator) Step(ctx context.Context, runtimeSigs RuntimeSignals) (Ste
 		result.GovernorState = c.governor.CurrentState()
 	}
 
+	c.mu.Unlock()
+	emitHealthSignals(notifier, pendingSignals)
 	return result, stepErr
+}
+
+func (c *Coordinator) collectHealthSignalsLocked(
+	notifier health.Notifier,
+	hasCapProv bool,
+	result StepResult,
+	cpuCap CPUCapacityMetadata,
+	storageErr error,
+) []*health.Signal {
+	if notifier == nil {
+		return nil
+	}
+	now := c.nowFunc().UTC()
+	var signals []*health.Signal
+
+	if hasCapProv {
+		desiredCPU := health.CPUStateCapacityVerified
+		if cpuCap.Confidence != cgroup.CapacityKnown {
+			desiredCPU = health.CPUStateCapacityUnverified
+		}
+		if desiredCPU != c.lastHealthCPUState {
+			if desiredCPU == health.CPUStateCapacityUnverified || c.lastHealthCPUState == health.CPUStateCapacityUnverified {
+				signals = append(signals, &health.Signal{
+					Type:       health.SignalTypeCPUCapacityUnverified,
+					State:      desiredCPU,
+					Message:    fmt.Sprintf("CPU denominator confidence=%s source=%s effective_cores=%.3f", cpuCap.Confidence, cpuCap.Source, cpuCap.EffectiveCores),
+					OccurredAt: now,
+					Metadata: map[string]interface{}{
+						"confidence":      string(cpuCap.Confidence),
+						"effective_cores": cpuCap.EffectiveCores,
+						"source":          cpuCap.Source,
+					},
+				})
+			}
+			c.lastHealthCPUState = desiredCPU
+		}
+	}
+
+	if result.StorageState != "" && result.StorageState != c.lastHealthStorageState {
+		emitStorage := result.StorageState != StorageStateHealthyEvaluated || c.lastHealthStorageState != ""
+		c.lastHealthStorageState = result.StorageState
+		if emitStorage {
+			msg := fmt.Sprintf("governor storage readiness state=%s blocked=%v", result.StorageState, result.StorageBlocked)
+			if storageErr != nil {
+				msg = fmt.Sprintf("%s: %v", msg, storageErr)
+			}
+			signals = append(signals, &health.Signal{
+				Type:       health.SignalTypeStorageReadiness,
+				State:      string(result.StorageState),
+				Message:    msg,
+				OccurredAt: now,
+				Metadata: map[string]interface{}{
+					"storage_blocked":      result.StorageBlocked,
+					"storage_budget_bytes": c.config.StorageBudgetBytes,
+				},
+			})
+		}
+	}
+
+	return signals
+}
+
+func emitHealthSignals(notifier health.Notifier, signals []*health.Signal) {
+	if notifier == nil {
+		return
+	}
+	for _, sig := range signals {
+		_ = notifier.Notify(sig)
+	}
 }

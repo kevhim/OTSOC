@@ -25,6 +25,7 @@ type CgroupSnapshot struct {
 	CgroupMemoryPeak      *uint64  `json:"cgroup_memory_peak_bytes,omitempty"`
 	ProcStatTicks         *int64   `json:"proc_stat_ticks,omitempty"`
 	ProcRSSBytes          *uint64  `json:"proc_rss_bytes,omitempty"`
+	ProcIOWriteBytes      *uint64  `json:"proc_io_write_bytes,omitempty"`
 }
 
 func readTrimmedFile(path string) (string, bool) {
@@ -84,6 +85,31 @@ func parseProcStatmRSS(raw string, pageSize int) (uint64, bool) {
 	return pages * uint64(pageSize), true
 }
 
+func parseProcIOWriteBytes(raw string) (uint64, bool) {
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "write_bytes:") {
+			fields := strings.Fields(trimmed)
+			if len(fields) == 2 {
+				v, err := strconv.ParseUint(fields[1], 10, 64)
+				if err == nil {
+					return v, true
+				}
+			}
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// ComputeWriteIOBytesPerSec computes process write throughput between two cumulative /proc/self/io snapshots.
+func ComputeWriteIOBytesPerSec(prevWrite, currWrite uint64, wallSec float64) (float64, bool) {
+	if wallSec <= 0 || currWrite < prevWrite {
+		return 0, false
+	}
+	return float64(currWrite-prevWrite) / wallSec, true
+}
+
 // CaptureCgroupSnapshot gathers current OS runtime, cgroup v2 limits, and procfs process counters.
 func CaptureCgroupSnapshot() CgroupSnapshot {
 	snap := CgroupSnapshot{
@@ -136,6 +162,11 @@ func CaptureCgroupSnapshot() CgroupSnapshot {
 	if raw, ok := readTrimmedFile("/proc/self/statm"); ok {
 		if rss, valid := parseProcStatmRSS(raw, os.Getpagesize()); valid {
 			snap.ProcRSSBytes = &rss
+		}
+	}
+	if raw, ok := readTrimmedFile("/proc/self/io"); ok {
+		if wb, valid := parseProcIOWriteBytes(raw); valid {
+			snap.ProcIOWriteBytes = &wb
 		}
 	}
 	return snap

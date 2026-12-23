@@ -67,20 +67,22 @@ type Sample struct {
 // DurableStorageSnapshot records durable database row counts inspected prior to database close.
 // Distinguishes source telemetry from derived detection findings, pending events, DLQ, and backlog.
 type DurableStorageSnapshot struct {
-	InitialBacklogPendingEvents  *uint64                    `json:"initial_backlog_pending_events,omitempty"`
-	DurablePendingEvents         *uint64                    `json:"durable_pending_events"`
-	DurableDLQEvents             *uint64                    `json:"durable_dlq_events"`
-	DurableTotalEvents           *uint64                    `json:"durable_total_events"`
-	SourceTelemetryEvents        *uint64                    `json:"source_telemetry_events"`
-	DerivedFindingsEvents        *uint64                    `json:"derived_findings_events"`
-	PrunedEventsTotal            *uint64                    `json:"pruned_events_total"` // kept null (retention pruning not active in Phase 4)
-	SequenceLedgerRows           *uint64                    `json:"sequence_ledger_rows,omitempty"`
-	SequencePendingScanRows      *uint64                    `json:"sequence_pending_scan_rows,omitempty"`
-	SequenceOutOfPrefixBlocked   *uint64                    `json:"sequence_out_of_prefix_blocked,omitempty"`
-	SequenceLegacyUnresolvedRows *uint64                    `json:"sequence_legacy_unresolved_rows,omitempty"`
-	SequenceLegacyGapSequences   *uint64                    `json:"sequence_legacy_gap_sequences,omitempty"`
-	SequenceWatermarkBlocked     *bool                      `json:"sequence_watermark_blocked,omitempty"`
-	RetentionReadiness           *RetentionReadinessSummary `json:"retention_readiness,omitempty"`
+	InitialBacklogPendingEvents  *uint64                         `json:"initial_backlog_pending_events,omitempty"`
+	DurablePendingEvents         *uint64                         `json:"durable_pending_events"`
+	DurableDLQEvents             *uint64                         `json:"durable_dlq_events"`
+	DurableTotalEvents           *uint64                         `json:"durable_total_events"`
+	SourceTelemetryEvents        *uint64                         `json:"source_telemetry_events"`
+	DerivedFindingsEvents        *uint64                         `json:"derived_findings_events"`
+	PrunedEventsTotal            *uint64                         `json:"pruned_events_total"` // kept null (retention pruning not active in Phase 4)
+	SequenceLedgerRows           *uint64                         `json:"sequence_ledger_rows,omitempty"`
+	SequencePendingScanRows      *uint64                         `json:"sequence_pending_scan_rows,omitempty"`
+	SequenceOutOfPrefixBlocked   *uint64                         `json:"sequence_out_of_prefix_blocked,omitempty"`
+	SequenceLegacyUnresolvedRows *uint64                         `json:"sequence_legacy_unresolved_rows,omitempty"`
+	SequenceLegacyGapSequences   *uint64                         `json:"sequence_legacy_gap_sequences,omitempty"`
+	SequenceWatermarkBlocked     *bool                           `json:"sequence_watermark_blocked,omitempty"`
+	RetentionReadiness           *RetentionReadinessSummary      `json:"retention_readiness,omitempty"`
+	WriterMode                   string                          `json:"writer_mode,omitempty"`
+	GroupWriter                  *storage.GroupWriterDiagnostics `json:"group_writer,omitempty"`
 }
 
 // RetentionReadinessSummary captures a bounded, scalar-only read-only summary of local
@@ -218,6 +220,8 @@ type QueueAccountingSummary struct {
 	BlockedEnqueueAttemptsTotal        uint64  `json:"blocked_enqueue_attempts_total"`
 	PressureEpisodesTotal              uint64  `json:"pressure_episodes_total"`
 	TimeSpentFullSeconds               float64 `json:"time_spent_full_seconds"`
+	QueueWaitAvgMS                     float64 `json:"queue_wait_avg_ms"`
+	QueueWaitMaxMS                     float64 `json:"queue_wait_max_ms"`
 }
 
 // EventAccountingSummary aggregates all verified accounting boundaries into the final report.

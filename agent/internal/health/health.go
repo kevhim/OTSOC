@@ -22,6 +22,8 @@ const (
 	SignalTypeStorageEvidenceRefsSat     = "storage_evidence_refs_saturated"
 	SignalTypeStoragePrefixBlocked       = "storage_sequence_prefix_blocked"
 	SignalTypeStoragePrefixRecovered     = "storage_sequence_prefix_recovered"
+	SignalTypeCPUCapacityUnverified      = "cpu_capacity_unverified"
+	SignalTypeStorageReadiness           = "governor_storage_readiness"
 
 	StorageStateNormal              = "NORMAL"
 	StorageStatePruning             = "PRUNING"
@@ -33,6 +35,14 @@ const (
 	StorageStateEvidenceRefsSat     = "EVIDENCE_REFS_SATURATED"
 	StorageStatePrefixBlocked       = "SEQUENCE_PREFIX_BLOCKED"
 	StorageStatePrefixRecovered     = "SEQUENCE_PREFIX_RECOVERED"
+
+	CPUStateCapacityUnverified       = "CPU_CAPACITY_UNVERIFIED"
+	CPUStateCapacityVerified         = "CPU_CAPACITY_VERIFIED"
+	StorageReadinessHealthy          = "HEALTHY_EVALUATED"
+	StorageReadinessUnconfigured     = "UNCONFIGURED"
+	StorageReadinessUnavailable      = "UNAVAILABLE"
+	StorageReadinessMalformed        = "MALFORMED_METADATA"
+	StorageReadinessMeasurementError = "MEASUREMENT_ERROR"
 )
 
 var (

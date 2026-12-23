@@ -17,6 +17,7 @@ import (
 
 	"redcyberfox/agent/internal/governor"
 	"redcyberfox/agent/internal/interfaces"
+	"redcyberfox/agent/internal/storage"
 	"redcyberfox/pkg/events"
 )
 
@@ -51,14 +52,15 @@ type Forwarder struct {
 	httpClient *http.Client
 	storage    interfaces.Storage
 
-	mu           sync.Mutex
-	wakeup       chan struct{}
-	cancel       context.CancelFunc
-	wg           sync.WaitGroup
-	started      bool
-	stopped      bool
-	networkState atomic.Uint32
-	networkHook  atomic.Pointer[func(governor.NetworkState)]
+	mu                   sync.Mutex
+	wakeup               chan struct{}
+	cancel               context.CancelFunc
+	wg                   sync.WaitGroup
+	started              bool
+	stopped              bool
+	networkState         atomic.Uint32
+	experimentalV2Ranges atomic.Bool
+	networkHook          atomic.Pointer[func(governor.NetworkState)]
 
 	accMu                                sync.Mutex
 	attemptsTotal                        uint64
@@ -218,43 +220,197 @@ func (f *Forwarder) Stop() error {
 	return nil
 }
 
+const forwarderBurstCoalesceWindow = 500 * time.Millisecond
+
 func (f *Forwarder) run(ctx context.Context) {
 	defer f.wg.Done()
 
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
-	for {
-		f.processPending(ctx)
-		f.processPendingScanStatuses(ctx)
+	ctrl, hasCtrl := f.storage.(storage.GroupWriterController)
+	coordStore, hasCoord := f.storage.(storage.CoordinatedForwarderBatchStore)
+	var lastWorkAt time.Time
+	var statusRetryPauseUntil time.Time
+	statusConsecEndpointFails := 0
+	fromWakeup := false
 
+	for {
+		if fromWakeup && hasCtrl && ctrl.WriterEnabled() && !lastWorkAt.IsZero() {
+			if since := time.Since(lastWorkAt); since < forwarderBurstCoalesceWindow {
+				cTimer := time.NewTimer(forwarderBurstCoalesceWindow - since)
+				select {
+				case <-ctx.Done():
+					cTimer.Stop()
+					return
+				case <-ticker.C:
+					cTimer.Stop()
+				case <-cTimer.C:
+				}
+			}
+		}
+
+		if hasCtrl && ctrl.WriterEnabled() && hasCoord {
+			var mutBatch storage.ForwarderMutationBatch
+			evCount := f.processPendingWithBatch(ctx, &mutBatch)
+			stLimit := 200
+			if statusConsecEndpointFails > 0 {
+				stLimit = 50
+			}
+			stCount := 0
+			// When /v1/scan-statuses repeatedly fails at the transport/404 level,
+			// probe one bounded row with exponential backoff (5s..30s) rather than
+			// re-scanning or mutating the entire un-ACKed backlog every cycle.
+			now := time.Now()
+			if statusRetryPauseUntil.IsZero() || now.Add(250*time.Millisecond).After(statusRetryPauseUntil) {
+				var saw404, sawAsync202 bool
+				stCount, saw404, sawAsync202 = f.processPendingScanStatusesEx(ctx, &mutBatch, stLimit)
+				if (saw404 || (len(mutBatch.StatusFailures) > 0 && !sawAsync202)) && len(mutBatch.StatusAcks) == 0 && len(mutBatch.StatusConflicts) == 0 && len(mutBatch.StatusPermanentFailures) == 0 {
+					statusConsecEndpointFails++
+					shift := statusConsecEndpointFails - 1
+					if shift > 3 {
+						shift = 3
+					}
+					backoffSec := 5 << shift
+					if backoffSec > 30 {
+						backoffSec = 30
+					}
+					statusRetryPauseUntil = now.Add(time.Duration(backoffSec) * time.Second)
+					stCount = 0
+				} else {
+					statusConsecEndpointFails = 0
+					statusRetryPauseUntil = time.Time{}
+				}
+			}
+			f.flushForwarderMutationBatch(ctx, coordStore, &mutBatch)
+			if evCount > 0 || stCount > 0 || len(mutBatch.StatusFailures) > 0 {
+				lastWorkAt = time.Now()
+			}
+			if (evCount >= 50 || (statusConsecEndpointFails == 0 && stCount >= stLimit)) && ctx.Err() == nil {
+				fromWakeup = false
+				continue
+			}
+		} else {
+			f.processPending(ctx)
+			f.processPendingScanStatuses(ctx)
+			if f.experimentalV2Ranges.Load() {
+				f.processPendingScanRanges(ctx)
+			}
+		}
+
+		fromWakeup = false
 		select {
 		case <-ctx.Done():
 			return
 		case <-f.wakeup:
+			fromWakeup = true
 		case <-ticker.C:
 		}
 	}
 }
 
+func (f *Forwarder) flushForwarderMutationBatch(ctx context.Context, coordStore storage.CoordinatedForwarderBatchStore, batch *storage.ForwarderMutationBatch) {
+	if batch == nil {
+		return
+	}
+	if len(batch.RemoveEventIDs) == 0 &&
+		len(batch.StatusAcks) == 0 &&
+		len(batch.StatusFailures) == 0 &&
+		len(batch.StatusConflicts) == 0 &&
+		len(batch.StatusPermanentFailures) == 0 {
+		return
+	}
+
+	res, err := coordStore.CommitForwarderBatch(ctx, *batch)
+	if len(batch.RemoveEventIDs) > 0 {
+		if err != nil || res.RemoveErr != nil {
+			rErr := err
+			if rErr == nil {
+				rErr = res.RemoveErr
+			}
+			f.accMu.Lock()
+			f.localRemovalErrorsTotal += uint64(len(batch.RemoveEventIDs))
+			f.accMu.Unlock()
+			log.Printf("CRITICAL: Failed to batch remove %d events after 202 response: %v", len(batch.RemoveEventIDs), rErr)
+		} else {
+			f.accMu.Lock()
+			f.localRemovedTotal += uint64(len(batch.RemoveEventIDs))
+			f.accMu.Unlock()
+		}
+	}
+
+	for i, ack := range batch.StatusAcks {
+		var aErr error
+		if err != nil {
+			aErr = err
+		} else if i < len(res.StatusAckErrs) {
+			aErr = res.StatusAckErrs[i]
+		}
+		if aErr != nil {
+			f.accMu.Lock()
+			f.statusLocalAckErrorsTotal += uint64(len(ack.Targets))
+			f.accMu.Unlock()
+			log.Printf("CRITICAL: Failed local ACK for committed scan statuses: %v", aErr)
+		} else {
+			f.accMu.Lock()
+			f.statusLocalAckedTotal += uint64(len(ack.Targets))
+			f.accMu.Unlock()
+		}
+	}
+}
+
 func (f *Forwarder) processPending(ctx context.Context) {
+	f.processPendingWithBatch(ctx, nil)
+}
+
+func (f *Forwarder) processPendingWithBatch(ctx context.Context, mutBatch *storage.ForwarderMutationBatch) int {
 	eventsList, err := f.storage.GetPendingEvents(ctx, 50)
 	if err != nil {
 		if err.Error() != "DEGRADED_STORAGE: DB not initialized" {
 			log.Printf("Forwarder failed to get pending events: %v", err)
 		}
-		return
+		return 0
 	}
 
+	remover, hasBatchRemover := f.storage.(storage.BatchEventRemover)
+	ctrl, hasCtrl := f.storage.(storage.GroupWriterController)
+	useBatchRemoval := mutBatch != nil || (hasBatchRemover && hasCtrl && ctrl.WriterEnabled())
+
+	var acceptedIDs []string
 	for _, ev := range eventsList {
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		f.sendEvent(ctx, ev)
+		if accepted := f.sendEventInternal(ctx, ev, useBatchRemoval); accepted && useBatchRemoval {
+			acceptedIDs = append(acceptedIDs, ev.EventID)
+		}
 	}
+
+	if mutBatch != nil {
+		mutBatch.RemoveEventIDs = append(mutBatch.RemoveEventIDs, acceptedIDs...)
+		return len(eventsList)
+	}
+
+	if useBatchRemoval && len(acceptedIDs) > 0 {
+		if err := remover.RemoveEventsBatch(ctx, acceptedIDs); err != nil {
+			f.accMu.Lock()
+			f.localRemovalErrorsTotal += uint64(len(acceptedIDs))
+			f.accMu.Unlock()
+			log.Printf("CRITICAL: Failed to batch remove %d events after 202 response: %v", len(acceptedIDs), err)
+		} else {
+			f.accMu.Lock()
+			f.localRemovedTotal += uint64(len(acceptedIDs))
+			f.accMu.Unlock()
+		}
+	}
+	return len(eventsList)
 }
 
 func (f *Forwarder) sendEvent(ctx context.Context, event *events.CanonicalEvent) {
+	f.sendEventInternal(ctx, event, false)
+}
+
+func (f *Forwarder) sendEventInternal(ctx context.Context, event *events.CanonicalEvent, deferRemove bool) bool {
 	if event.TenantID != f.tenantID {
 		f.accMu.Lock()
 		f.dlqTotal++
@@ -263,7 +419,7 @@ func (f *Forwarder) sendEvent(ctx context.Context, event *events.CanonicalEvent)
 		if err != nil {
 			log.Printf("CRITICAL: Failed to move tenant mismatched event %s to DLQ: %v", event.EventID, err)
 		}
-		return
+		return false
 	}
 
 	payload, err := json.Marshal(event)
@@ -275,7 +431,7 @@ func (f *Forwarder) sendEvent(ctx context.Context, event *events.CanonicalEvent)
 		if err != nil {
 			log.Printf("CRITICAL: Failed to move serialization-error event %s to DLQ: %v", event.EventID, err)
 		}
-		return
+		return false
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", f.apiURL+"/v1/ingest", bytes.NewReader(payload))
@@ -286,7 +442,7 @@ func (f *Forwarder) sendEvent(ctx context.Context, event *events.CanonicalEvent)
 		if err := f.storage.MarkFailed(ctx, event.EventID, 0, err); err != nil {
 			log.Printf("CRITICAL: Failed to mark event %s as failed (req creation): %v", event.EventID, err)
 		}
-		return
+		return false
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -309,7 +465,7 @@ func (f *Forwarder) sendEvent(ctx context.Context, event *events.CanonicalEvent)
 		if err := f.storage.MarkFailed(ctx, event.EventID, 0, err); err != nil {
 			log.Printf("CRITICAL: Failed to mark event %s as failed (http do): %v", event.EventID, err)
 		}
-		return
+		return false
 	}
 	defer resp.Body.Close()
 	f.updateNetworkState(networkOnline)
@@ -322,6 +478,10 @@ func (f *Forwarder) sendEvent(ctx context.Context, event *events.CanonicalEvent)
 		f.httpAcceptedTotal++
 		f.accMu.Unlock()
 
+		if deferRemove {
+			return true
+		}
+
 		if err := f.storage.RemoveEvent(ctx, event.EventID); err != nil {
 			f.accMu.Lock()
 			f.localRemovalErrorsTotal++
@@ -332,7 +492,7 @@ func (f *Forwarder) sendEvent(ctx context.Context, event *events.CanonicalEvent)
 			f.localRemovedTotal++
 			f.accMu.Unlock()
 		}
-		return
+		return true
 	}
 
 	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict { // 400 / 409
@@ -350,7 +510,7 @@ func (f *Forwarder) sendEvent(ctx context.Context, event *events.CanonicalEvent)
 		if err := f.storage.MoveToDLQ(ctx, event, failureType, bodyStr); err != nil {
 			log.Printf("CRITICAL: Failed to move event %s to DLQ after %d: %v", event.EventID, resp.StatusCode, err)
 		}
-		return
+		return false
 	}
 
 	// For 429, respect Retry-After
@@ -374,23 +534,121 @@ func (f *Forwarder) sendEvent(ctx context.Context, event *events.CanonicalEvent)
 	if err := f.storage.MarkFailed(ctx, event.EventID, retryAfter, fmt.Errorf("HTTP %d: %s", resp.StatusCode, bodyStr)); err != nil {
 		log.Printf("CRITICAL: Failed to mark event %s as failed (HTTP %d): %v", event.EventID, resp.StatusCode, err)
 	}
+	return false
+}
+
+type statusMutationSink struct {
+	f                 *Forwarder
+	store             interfaces.ScanStatusTransportStore
+	mutBatch          *storage.ForwarderMutationBatch
+	sawUnsupported404 bool
+	sawAsyncAccepted  bool
+}
+
+func (s *statusMutationSink) ackBatch(ctx context.Context, tenantID, deviceID string, ackTargets []interfaces.ScanStatusAckTarget) {
+	if s.mutBatch != nil {
+		s.f.accMu.Lock()
+		s.f.statusDBAckedTotal += uint64(len(ackTargets))
+		s.f.accMu.Unlock()
+		s.mutBatch.StatusAcks = append(s.mutBatch.StatusAcks, storage.ForwarderStatusAck{
+			TenantID: tenantID,
+			DeviceID: deviceID,
+			Targets:  ackTargets,
+		})
+		return
+	}
+	s.f.accMu.Lock()
+	s.f.statusDBAckedTotal += uint64(len(ackTargets))
+	s.f.accMu.Unlock()
+	if err := s.store.AckScanStatusBatch(ctx, tenantID, deviceID, ackTargets); err != nil {
+		s.f.accMu.Lock()
+		s.f.statusLocalAckErrorsTotal++
+		s.f.accMu.Unlock()
+		log.Printf("CRITICAL: Failed local ACK for committed scan statuses: %v", err)
+	} else {
+		s.f.accMu.Lock()
+		s.f.statusLocalAckedTotal += uint64(len(ackTargets))
+		s.f.accMu.Unlock()
+	}
+}
+
+func (s *statusMutationSink) markFailed(ctx context.Context, tenantID string, targets []interfaces.ScanStatusAckTarget, retryAfter int, sendErr error) {
+	if s.mutBatch != nil {
+		s.mutBatch.StatusFailures = append(s.mutBatch.StatusFailures, storage.ForwarderStatusFailure{
+			TenantID:   tenantID,
+			Targets:    targets,
+			RetryAfter: retryAfter,
+			SendErr:    sendErr,
+		})
+		return
+	}
+	_ = s.store.MarkScanStatusTransportFailed(ctx, tenantID, targets, retryAfter, sendErr)
+}
+
+func (s *statusMutationSink) markConflict(ctx context.Context, tenantID, statusID, payloadSHA256, reason string) {
+	if s.mutBatch != nil {
+		s.mutBatch.StatusConflicts = append(s.mutBatch.StatusConflicts, storage.ForwarderStatusConflict{
+			TenantID:      tenantID,
+			StatusID:      statusID,
+			PayloadSHA256: payloadSHA256,
+			Reason:        reason,
+		})
+		return
+	}
+	_ = s.store.MarkScanStatusTransportConflict(ctx, tenantID, statusID, payloadSHA256, reason)
+}
+
+func (s *statusMutationSink) markPermanentFailure(ctx context.Context, tenantID, statusID, payloadSHA256, terminalState, reason string) {
+	if s.mutBatch != nil {
+		s.mutBatch.StatusPermanentFailures = append(s.mutBatch.StatusPermanentFailures, storage.ForwarderStatusPermanentFailure{
+			TenantID:      tenantID,
+			StatusID:      statusID,
+			PayloadSHA256: payloadSHA256,
+			TerminalState: terminalState,
+			Reason:        reason,
+		})
+		return
+	}
+	_ = s.store.MarkScanStatusTransportPermanentFailure(ctx, tenantID, statusID, payloadSHA256, terminalState, reason)
 }
 
 func (f *Forwarder) processPendingScanStatuses(ctx context.Context) {
+	f.processPendingScanStatusesWithBatch(ctx, nil)
+}
+
+func (f *Forwarder) processPendingScanStatusesWithBatch(ctx context.Context, mutBatch *storage.ForwarderMutationBatch) int {
+	return f.processPendingScanStatusesWithLimit(ctx, mutBatch, 50)
+}
+
+func (f *Forwarder) processPendingScanStatusesWithLimit(ctx context.Context, mutBatch *storage.ForwarderMutationBatch, limit int) int {
+	n, _, _ := f.processPendingScanStatusesEx(ctx, mutBatch, limit)
+	return n
+}
+
+func (f *Forwarder) processPendingScanStatusesEx(ctx context.Context, mutBatch *storage.ForwarderMutationBatch, limit int) (int, bool, bool) {
 	statusStore, ok := f.storage.(interfaces.ScanStatusTransportStore)
 	if !ok {
-		return
+		return 0, false, false
+	}
+	if limit <= 0 {
+		limit = 50
 	}
 
-	pending, err := statusStore.GetPendingScanStatuses(ctx, 50)
+	pending, err := statusStore.GetPendingScanStatuses(ctx, limit)
 	if err != nil {
 		if err.Error() != "DEGRADED_STORAGE: DB not initialized" {
 			log.Printf("Forwarder failed to query pending scan statuses: %v", err)
 		}
-		return
+		return 0, false, false
 	}
 	if len(pending) == 0 {
-		return
+		return 0, false, false
+	}
+
+	sink := &statusMutationSink{
+		f:        f,
+		store:    statusStore,
+		mutBatch: mutBatch,
 	}
 
 	byDevice := make(map[string][]events.DurableScanStatus)
@@ -404,7 +662,7 @@ func (f *Forwarder) processPendingScanStatuses(ctx context.Context) {
 			f.statusConflictTotal++
 			f.accMu.Unlock()
 			sha, _ := st.PayloadSHA256()
-			_ = statusStore.MarkScanStatusTransportConflict(ctx, st.TenantID, st.StatusID, sha,
+			sink.markConflict(ctx, st.TenantID, st.StatusID, sha,
 				fmt.Sprintf("scan status tenant %s != forwarder tenant %s", st.TenantID, f.tenantID))
 			continue
 		}
@@ -416,10 +674,11 @@ func (f *Forwarder) processPendingScanStatuses(ctx context.Context) {
 
 	for _, devID := range deviceOrder {
 		if ctx.Err() != nil {
-			return
+			return len(pending), sink.sawUnsupported404, sink.sawAsyncAccepted
 		}
-		f.sendScanStatusBatch(ctx, statusStore, devID, byDevice[devID])
+		f.sendScanStatusBatch(ctx, sink, devID, byDevice[devID])
 	}
+	return len(pending), sink.sawUnsupported404, sink.sawAsyncAccepted
 }
 
 const (
@@ -446,7 +705,7 @@ func marshalScanStatusBatch(deviceID string, items []events.DurableScanStatus) (
 	})
 }
 
-func (f *Forwarder) sendScanStatusBatch(ctx context.Context, statusStore interfaces.ScanStatusTransportStore, deviceID string, batch []events.DurableScanStatus) {
+func (f *Forwarder) sendScanStatusBatch(ctx context.Context, sink *statusMutationSink, deviceID string, batch []events.DurableScanStatus) {
 	if len(batch) == 0 {
 		return
 	}
@@ -460,7 +719,7 @@ func (f *Forwarder) sendScanStatusBatch(ctx context.Context, statusStore interfa
 			f.accMu.Lock()
 			f.statusPermanentFailureTotal++
 			f.accMu.Unlock()
-			_ = statusStore.MarkScanStatusTransportPermanentFailure(ctx, f.tenantID, batch[i].StatusID, "",
+			sink.markPermanentFailure(ctx, f.tenantID, batch[i].StatusID, "",
 				interfaces.ScanStatusTransportStatePermanentRejected, shaErr.Error())
 			continue
 		}
@@ -472,7 +731,7 @@ func (f *Forwarder) sendScanStatusBatch(ctx context.Context, statusStore interfa
 			if errors.Is(err, events.ErrScanStatusOversized) {
 				termState = interfaces.ScanStatusTransportStatePermanentOversized
 			}
-			_ = statusStore.MarkScanStatusTransportPermanentFailure(ctx, f.tenantID, batch[i].StatusID, sha, termState, err.Error())
+			sink.markPermanentFailure(ctx, f.tenantID, batch[i].StatusID, sha, termState, err.Error())
 			continue
 		}
 		sentSHA[batch[i].StatusID] = sha
@@ -487,7 +746,7 @@ func (f *Forwarder) sendScanStatusBatch(ctx context.Context, statusStore interfa
 		f.accMu.Lock()
 		f.statusPermanentFailureTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportPermanentFailure(ctx, f.tenantID, item.StatusID, sentSHA[item.StatusID],
+		sink.markPermanentFailure(ctx, f.tenantID, item.StatusID, sentSHA[item.StatusID],
 			interfaces.ScanStatusTransportStatePermanentOversized,
 			fmt.Sprintf("single scan status exceeds %d-byte transport frame limit", maxScanStatusRequestBytes))
 	}
@@ -496,7 +755,7 @@ func (f *Forwarder) sendScanStatusBatch(ctx context.Context, statusStore interfa
 		if ctx.Err() != nil {
 			return
 		}
-		f.sendScanStatusChunk(ctx, statusStore, deviceID, chunk, payloads[idx], sentSHA)
+		f.sendScanStatusChunk(ctx, sink, deviceID, chunk, payloads[idx], sentSHA)
 	}
 }
 
@@ -598,7 +857,7 @@ func chunkScanStatusBatch(
 
 func (f *Forwarder) sendScanStatusChunk(
 	ctx context.Context,
-	statusStore interfaces.ScanStatusTransportStore,
+	sink *statusMutationSink,
 	deviceID string,
 	chunk []events.DurableScanStatus,
 	payload []byte,
@@ -617,23 +876,23 @@ func (f *Forwarder) sendScanStatusChunk(
 		var err error
 		payload, err = marshalScanStatusBatch(deviceID, chunk)
 		if err != nil {
-			_ = statusStore.MarkScanStatusTransportFailed(ctx, f.tenantID, targets, 0, err)
+			sink.markFailed(ctx, f.tenantID, targets, 0, err)
 			return
 		}
 	}
 	if len(payload) > maxScanStatusRequestBytes {
 		if len(chunk) > 1 {
 			mid := len(chunk) / 2
-			f.sendScanStatusChunk(ctx, statusStore, deviceID, chunk[:mid], nil, sentSHA)
+			f.sendScanStatusChunk(ctx, sink, deviceID, chunk[:mid], nil, sentSHA)
 			if ctx.Err() == nil {
-				f.sendScanStatusChunk(ctx, statusStore, deviceID, chunk[mid:], nil, sentSHA)
+				f.sendScanStatusChunk(ctx, sink, deviceID, chunk[mid:], nil, sentSHA)
 			}
 			return
 		}
 		f.accMu.Lock()
 		f.statusPermanentFailureTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportPermanentFailure(ctx, f.tenantID, chunk[0].StatusID, sentSHA[chunk[0].StatusID],
+		sink.markPermanentFailure(ctx, f.tenantID, chunk[0].StatusID, sentSHA[chunk[0].StatusID],
 			interfaces.ScanStatusTransportStatePermanentOversized,
 			fmt.Sprintf("single scan status exceeds %d-byte transport frame limit (%d bytes)", maxScanStatusRequestBytes, len(payload)))
 		return
@@ -644,7 +903,7 @@ func (f *Forwarder) sendScanStatusChunk(
 		f.accMu.Lock()
 		f.statusRetryTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportFailed(ctx, f.tenantID, targets, 0, err)
+		sink.markFailed(ctx, f.tenantID, targets, 0, err)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -664,7 +923,7 @@ func (f *Forwarder) sendScanStatusChunk(
 		f.accMu.Lock()
 		f.statusRetryTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportFailed(ctx, f.tenantID, targets, 0, err)
+		sink.markFailed(ctx, f.tenantID, targets, 0, err)
 		return
 	}
 	defer resp.Body.Close()
@@ -675,16 +934,16 @@ func (f *Forwarder) sendScanStatusChunk(
 	if resp.StatusCode == http.StatusRequestEntityTooLarge {
 		if len(chunk) > 1 {
 			mid := len(chunk) / 2
-			f.sendScanStatusChunk(ctx, statusStore, deviceID, chunk[:mid], nil, sentSHA)
+			f.sendScanStatusChunk(ctx, sink, deviceID, chunk[:mid], nil, sentSHA)
 			if ctx.Err() == nil {
-				f.sendScanStatusChunk(ctx, statusStore, deviceID, chunk[mid:], nil, sentSHA)
+				f.sendScanStatusChunk(ctx, sink, deviceID, chunk[mid:], nil, sentSHA)
 			}
 			return
 		}
 		f.accMu.Lock()
 		f.statusPermanentFailureTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportPermanentFailure(ctx, f.tenantID, chunk[0].StatusID, sentSHA[chunk[0].StatusID],
+		sink.markPermanentFailure(ctx, f.tenantID, chunk[0].StatusID, sentSHA[chunk[0].StatusID],
 			interfaces.ScanStatusTransportStatePermanentOversized,
 			"server HTTP 413 Request Entity Too Large for single scan status")
 		return
@@ -701,7 +960,7 @@ func (f *Forwarder) sendScanStatusChunk(
 					f.accMu.Lock()
 					f.statusPermanentFailureTotal++
 					f.accMu.Unlock()
-					_ = statusStore.MarkScanStatusTransportPermanentFailure(ctx, f.tenantID, sid, sha,
+					sink.markPermanentFailure(ctx, f.tenantID, sid, sha,
 						interfaces.ScanStatusTransportStatePermanentRejected, item.Reason)
 				}
 			}
@@ -715,7 +974,7 @@ func (f *Forwarder) sendScanStatusChunk(
 				f.accMu.Lock()
 				f.statusRetryTotal++
 				f.accMu.Unlock()
-				_ = statusStore.MarkScanStatusTransportFailed(ctx, f.tenantID, statusAckTargets(retryIDs, sentSHA), 0, fmt.Errorf("HTTP 400 partial rejection"))
+				sink.markFailed(ctx, f.tenantID, statusAckTargets(retryIDs, sentSHA), 0, fmt.Errorf("HTTP 400 partial rejection"))
 			}
 			return
 		}
@@ -723,7 +982,7 @@ func (f *Forwarder) sendScanStatusChunk(
 			f.accMu.Lock()
 			f.statusPermanentFailureTotal++
 			f.accMu.Unlock()
-			_ = statusStore.MarkScanStatusTransportPermanentFailure(ctx, f.tenantID, chunk[0].StatusID, sentSHA[chunk[0].StatusID],
+			sink.markPermanentFailure(ctx, f.tenantID, chunk[0].StatusID, sentSHA[chunk[0].StatusID],
 				interfaces.ScanStatusTransportStatePermanentRejected, string(rawBody))
 			return
 		}
@@ -734,7 +993,10 @@ func (f *Forwarder) sendScanStatusChunk(
 		f.accMu.Lock()
 		f.statusHTTPAcceptedWithoutCommitTotal++
 		f.accMu.Unlock()
-		f.reconcileScanStatusReceiptsAfter202(ctx, statusStore, deviceID, sentSHA, chunkIDs)
+		if sink != nil {
+			sink.sawAsyncAccepted = true
+		}
+		f.reconcileScanStatusReceiptsAfter202(ctx, sink, deviceID, sentSHA, chunkIDs)
 		return
 	}
 
@@ -749,7 +1011,7 @@ func (f *Forwarder) sendScanStatusChunk(
 					f.accMu.Lock()
 					f.statusConflictTotal++
 					f.accMu.Unlock()
-					_ = statusStore.MarkScanStatusTransportConflict(ctx, f.tenantID, sid, sha, "HTTP 409: "+item.Reason)
+					sink.markConflict(ctx, f.tenantID, sid, sha, "HTTP 409: "+item.Reason)
 				}
 			}
 		}
@@ -758,8 +1020,20 @@ func (f *Forwarder) sendScanStatusChunk(
 				f.accMu.Lock()
 				f.statusConflictTotal++
 				f.accMu.Unlock()
-				_ = statusStore.MarkScanStatusTransportConflict(ctx, f.tenantID, sid, sentSHA[sid], "HTTP 409 conflict")
+				sink.markConflict(ctx, f.tenantID, sid, sentSHA[sid], "HTTP 409 conflict")
 			}
+		}
+		return
+	}
+
+	if resp.StatusCode == http.StatusNotFound {
+		// HTTP 404 indicates an unsupported /v1/scan-statuses endpoint rather than a
+		// per-record transient failure: keep rows PENDING without burning SQLite retry budgets.
+		f.accMu.Lock()
+		f.statusRetryTotal++
+		f.accMu.Unlock()
+		if sink != nil {
+			sink.sawUnsupported404 = true
 		}
 		return
 	}
@@ -780,7 +1054,7 @@ func (f *Forwarder) sendScanStatusChunk(
 		f.accMu.Lock()
 		f.statusRetryTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportFailed(ctx, f.tenantID, targets, retryAfter, fmt.Errorf("HTTP %d: %s", resp.StatusCode, bodyStr))
+		sink.markFailed(ctx, f.tenantID, targets, retryAfter, fmt.Errorf("HTTP %d: %s", resp.StatusCode, bodyStr))
 		return
 	}
 
@@ -789,16 +1063,16 @@ func (f *Forwarder) sendScanStatusChunk(
 		f.accMu.Lock()
 		f.statusRetryTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportFailed(ctx, f.tenantID, targets, 0, fmt.Errorf("invalid status response JSON: %w", err))
+		sink.markFailed(ctx, f.tenantID, targets, 0, fmt.Errorf("invalid status response JSON: %w", err))
 		return
 	}
 
-	f.applyCommittedScanStatusResponse(ctx, statusStore, deviceID, sentSHA, chunkIDs, &parsed)
+	f.applyCommittedScanStatusResponse(ctx, sink, deviceID, sentSHA, chunkIDs, &parsed)
 }
 
 func (f *Forwarder) reconcileScanStatusReceiptsAfter202(
 	ctx context.Context,
-	statusStore interfaces.ScanStatusTransportStore,
+	sink *statusMutationSink,
 	deviceID string,
 	sentSHA map[string]string,
 	sentIDs []string,
@@ -816,11 +1090,11 @@ func (f *Forwarder) reconcileScanStatusReceiptsAfter202(
 		Statuses: queries,
 	})
 	if err != nil {
-		_ = statusStore.MarkScanStatusTransportFailed(ctx, f.tenantID, targets, 0, err)
+		sink.markFailed(ctx, f.tenantID, targets, 0, err)
 		return
 	}
 	if len(payload) > maxScanStatusRequestBytes {
-		_ = statusStore.MarkScanStatusTransportFailed(ctx, f.tenantID, targets, 0,
+		sink.markFailed(ctx, f.tenantID, targets, 0,
 			fmt.Errorf("receipt query payload exceeds %d-byte transport frame limit", maxScanStatusRequestBytes))
 		return
 	}
@@ -830,7 +1104,7 @@ func (f *Forwarder) reconcileScanStatusReceiptsAfter202(
 		f.accMu.Lock()
 		f.statusRetryTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportFailed(ctx, f.tenantID, targets, 0, err)
+		sink.markFailed(ctx, f.tenantID, targets, 0, err)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -843,17 +1117,29 @@ func (f *Forwarder) reconcileScanStatusReceiptsAfter202(
 		f.accMu.Lock()
 		f.statusRetryTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportFailed(ctx, f.tenantID, targets, 0, fmt.Errorf("http 202 without db commit receipt: %w", err))
+		sink.markFailed(ctx, f.tenantID, targets, 0, fmt.Errorf("http 202 without db commit receipt: %w", err))
 		return
 	}
 	defer resp.Body.Close()
 
 	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxScanStatusResponseBytes))
+	if resp.StatusCode == http.StatusNotFound {
+		// HTTP 404 indicates an unsupported /v1/scan-statuses endpoint rather than a
+		// per-record transient failure: keep rows PENDING without burning SQLite retry budgets.
+		f.accMu.Lock()
+		f.statusRetryTotal++
+		f.accMu.Unlock()
+		if sink != nil {
+			sink.sawUnsupported404 = true
+		}
+		return
+	}
+
 	if resp.StatusCode != http.StatusOK {
 		f.accMu.Lock()
 		f.statusRetryTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportFailed(ctx, f.tenantID, targets, 0, fmt.Errorf("http 202 without postgresql commit confirmation (receipt HTTP %d)", resp.StatusCode))
+		sink.markFailed(ctx, f.tenantID, targets, 0, fmt.Errorf("http 202 without postgresql commit confirmation (receipt HTTP %d)", resp.StatusCode))
 		return
 	}
 
@@ -862,15 +1148,15 @@ func (f *Forwarder) reconcileScanStatusReceiptsAfter202(
 		f.accMu.Lock()
 		f.statusRetryTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportFailed(ctx, f.tenantID, targets, 0, fmt.Errorf("invalid scan status receipt JSON: %w", err))
+		sink.markFailed(ctx, f.tenantID, targets, 0, fmt.Errorf("invalid scan status receipt JSON: %w", err))
 		return
 	}
-	f.applyCommittedScanStatusResponse(ctx, statusStore, deviceID, sentSHA, sentIDs, &receiptResp)
+	f.applyCommittedScanStatusResponse(ctx, sink, deviceID, sentSHA, sentIDs, &receiptResp)
 }
 
 func (f *Forwarder) applyCommittedScanStatusResponse(
 	ctx context.Context,
-	statusStore interfaces.ScanStatusTransportStore,
+	sink *statusMutationSink,
 	deviceID string,
 	sentSHA map[string]string,
 	sentIDs []string,
@@ -880,7 +1166,7 @@ func (f *Forwarder) applyCommittedScanStatusResponse(
 		f.accMu.Lock()
 		f.statusRetryTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportFailed(ctx, f.tenantID, statusAckTargets(sentIDs, sentSHA), 0, fmt.Errorf("response lacks verified PostgreSQL commit receipt"))
+		sink.markFailed(ctx, f.tenantID, statusAckTargets(sentIDs, sentSHA), 0, fmt.Errorf("response lacks verified PostgreSQL commit receipt"))
 		return
 	}
 
@@ -902,19 +1188,7 @@ func (f *Forwarder) applyCommittedScanStatusResponse(
 	}
 
 	if len(ackTargets) > 0 {
-		f.accMu.Lock()
-		f.statusDBAckedTotal += uint64(len(ackTargets))
-		f.accMu.Unlock()
-		if err := statusStore.AckScanStatusBatch(ctx, f.tenantID, deviceID, ackTargets); err != nil {
-			f.accMu.Lock()
-			f.statusLocalAckErrorsTotal++
-			f.accMu.Unlock()
-			log.Printf("CRITICAL: Failed local ACK for committed scan statuses: %v", err)
-		} else {
-			f.accMu.Lock()
-			f.statusLocalAckedTotal += uint64(len(ackTargets))
-			f.accMu.Unlock()
-		}
+		sink.ackBatch(ctx, f.tenantID, deviceID, ackTargets)
 	}
 
 	for _, item := range respBody.ConflictedStatuses {
@@ -927,7 +1201,7 @@ func (f *Forwarder) applyCommittedScanStatusResponse(
 		f.accMu.Lock()
 		f.statusConflictTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportConflict(ctx, f.tenantID, sid, sha, item.Reason)
+		sink.markConflict(ctx, f.tenantID, sid, sha, item.Reason)
 	}
 
 	for _, item := range respBody.RejectedStatuses {
@@ -940,7 +1214,7 @@ func (f *Forwarder) applyCommittedScanStatusResponse(
 		f.accMu.Lock()
 		f.statusPermanentFailureTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportPermanentFailure(ctx, f.tenantID, sid, sha,
+		sink.markPermanentFailure(ctx, f.tenantID, sid, sha,
 			interfaces.ScanStatusTransportStatePermanentRejected, item.Reason)
 	}
 
@@ -954,6 +1228,57 @@ func (f *Forwarder) applyCommittedScanStatusResponse(
 		f.accMu.Lock()
 		f.statusRetryTotal++
 		f.accMu.Unlock()
-		_ = statusStore.MarkScanStatusTransportFailed(ctx, f.tenantID, statusAckTargets(retryIDs, sentSHA), 0, fmt.Errorf("awaiting central postgresql commit confirmation"))
+		sink.markFailed(ctx, f.tenantID, statusAckTargets(retryIDs, sentSHA), 0, fmt.Errorf("awaiting central postgresql commit confirmation"))
+	}
+}
+
+type scanRangeStore interface {
+	GetPendingScanRanges(ctx context.Context, limit int) ([]storage.ScanRangeRecord, error)
+	AckScanRangeInterval(ctx context.Context, tenantID, deviceID, genID string, origStart, accStart, accEnd uint64) error
+}
+
+// SetExperimentalV2Ranges enables or disables opt-in v2 clean-range forwarding.
+func (f *Forwarder) SetExperimentalV2Ranges(enabled bool) {
+	f.experimentalV2Ranges.Store(enabled)
+}
+
+func (f *Forwarder) processPendingScanRanges(ctx context.Context) {
+	rs, ok := f.storage.(scanRangeStore)
+	if !ok {
+		return
+	}
+	ranges, err := rs.GetPendingScanRanges(ctx, 32)
+	if err != nil || len(ranges) == 0 {
+		return
+	}
+	for _, r := range ranges {
+		body, _ := json.Marshal(map[string]any{
+			"range_id":             r.RangeID,
+			"tenant_id":            r.TenantID,
+			"device_id":            r.DeviceID,
+			"stream_generation_id": r.StreamGenerationID,
+			"start_seq":            r.StartSeq,
+			"end_seq":              r.EndSeq,
+		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.apiURL+"/v2/scan-status-ranges", bytes.NewReader(body))
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-OTSOC-Range-Protocol", "v2")
+		resp, err := f.httpClient.Do(req)
+		if err != nil {
+			continue
+		}
+		var out struct {
+			AcceptedRanges [][2]uint64 `json:"accepted_ranges"`
+		}
+		if resp.StatusCode == http.StatusOK {
+			_ = json.NewDecoder(resp.Body).Decode(&out)
+			for _, iv := range out.AcceptedRanges {
+				_ = rs.AckScanRangeInterval(ctx, r.TenantID, r.DeviceID, r.StreamGenerationID, r.StartSeq, iv[0], iv[1])
+			}
+		}
+		_ = resp.Body.Close()
 	}
 }

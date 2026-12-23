@@ -1,0 +1,68 @@
+=== RUN: run_20261211_140349 ===
+Timestamp: 2026-12-11T14:04:12Z
+Revision:  4be3ea8c2131bbf09100bad256ea60831bf23a14 (dirty=true)
+
+=== SOURCE BOUNDARY STABILITY CHECKS ===
+[1] Checkpoint: pre-compilation   | Rev: 4be3ea8c2131bbf09100bad256ea60831bf23a14 | Dirty: true  | Valid: true
+    Notes: uncommitted changes detected:
+M agent/cmd/endpoint/main.go
+ M agent/cmd/qualify/main.go
+ M agent/internal/eventqueue/queue.go
+ M agent/internal/eventqueue/queue_test.go
+ M agent/internal/governor/coordinator.go
+ M agent/internal/governor/governor.go
+ M agent/internal/governor/metrics.go
+ M agent/internal/governor/supervisor.go
+ M agent/internal/governor/supervisor_integration_test.go
+ M agent/internal/health/health.go
+ M agent/internal/qualification/cgroup.go
+ M agent/internal/qualification/harness.go
+ M agent/internal/qualification/harness_test.go
+ M docs/context/CURRENT_STATE.md
+ M docs/context/ROADMAP_CONTEXT.md
+?? agent/cmd/qualify_proto/
+?? agent/internal/batchproto/
+?? agent/internal/detection/closed_loop_yarax_test.go
+?? agent/internal/detection/timer_30s_yarax_qualification_test.go
+?? agent/internal/governor/audit_reliability_test.go
+?? agent/internal/governor/timer_30s_qualification_test.go
+?? agent/internal/integration/closed_loop_governor_test.go
+?? docs/decisions/PHASE4_3_7_SQLITE_BATCHING_DESIGN.md
+?? docs/evidence/phase4/phase_4_3_6_closed_loop_qualification.md
+?? docs/evidence/phase4/phase_4_3_7_sqlite_batching_evidence.md
+[2] Checkpoint: post-compilation  | Rev: 4be3ea8c2131bbf09100bad256ea60831bf23a14 | Dirty: true  | Valid: true
+    Notes: uncommitted changes detected:
+M agent/cmd/endpoint/main.go
+ M agent/cmd/qualify/main.go
+ M agent/internal/eventqueue/queue.go
+ M agent/internal/eventqueue/queue_test.go
+ M agent/internal/governor/coordinator.go
+ M agent/internal/governor/governor.go
+ M agent/internal/governor/metrics.go
+ M agent/internal/governor/supervisor.go
+ M agent/internal/governor/supervisor_integration_test.go
+ M agent/internal/health/health.go
+ M agent/internal/qualification/cgroup.go
+ M agent/internal/qualification/harness.go
+ M agent/internal/qualification/harness_test.go
+ M docs/context/CURRENT_STATE.md
+ M docs/context/ROADMAP_CONTEXT.md
+?? agent/cmd/qualify_proto/
+?? agent/internal/batchproto/
+?? agent/internal/detection/closed_loop_yarax_test.go
+?? agent/internal/detection/timer_30s_yarax_qualification_test.go
+?? agent/internal/governor/audit_reliability_test.go
+?? agent/internal/governor/timer_30s_qualification_test.go
+?? agent/internal/integration/closed_loop_governor_test.go
+?? docs/decisions/PHASE4_3_7_SQLITE_BATCHING_DESIGN.md
+?? docs/evidence/phase4/phase_4_3_6_closed_loop_qualification.md
+?? docs/evidence/phase4/phase_4_3_7_sqlite_batching_evidence.md
+Note: Boundary checks establish boundary-state consistency; they cannot prove no transient edit occurred between checkpoints.
+
+=== EXECUTED COMMANDS ===
+[01] go build -v -o C:\Users\SAKSHA~1\AppData\Local\Temp\TestWorkload_WindowsMeasurementReports3550994554\002\endpoint.exe ./agent/cmd/endpoint
+     Dir: C:\Users\SAKSHAM SHAHA\Desktop\Projects\P2 cyber ot soc | Timeout: 1m30s | Duration: 8915ms | Status: SUCCESS (exit=0)
+[02] go version -m C:\Users\SAKSHA~1\AppData\Local\Temp\TestWorkload_WindowsMeasurementReports3550994554\002\endpoint.exe
+     Dir: C:\Users\SAKSHAM SHAHA\Desktop\Projects\P2 cyber ot soc | Timeout: 30s | Duration: 372ms | Status: SUCCESS (exit=0)
+[03] C:\Users\SAKSHA~1\AppData\Local\Temp\TestWorkload_WindowsMeasurementReports3550994554\002\endpoint.exe -config=C:\Users\SAKSHA~1\AppData\Local\Temp\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\001\agent.json -identity=C:\Users\SAKSHA~1\AppData\Local\Temp\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\001\identity.json -measure-report=C:\Users\SAKSHA~1\AppData\Local\Temp\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\001\report_idle.json -measure-profile=windows-smoke-idle -measure-duration=3s -measure-interval=1s
+     Dir: C:\Users\SAKSHA~1\AppData\Local\Temp\TestWorkload_WindowsMeasurementReportsScenario_Idle4012152285\001 | Timeout: 13s | Duration: 13034ms | Status: TIMEOUT (exit=1): command timed out after 13s

@@ -150,6 +150,21 @@ func (g *Governor) CurrentState() HostResourceState {
 	return g.currentState
 }
 
+// RecoveryRemaining reports the remaining recovery dwell duration when the
+// governor is elevated and healthy signals have already initiated recovery timing.
+func (g *Governor) RecoveryRemaining() (time.Duration, bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if g.currentState == StateNormal || g.recoveryStartTime.IsZero() {
+		return 0, false
+	}
+	elapsed := g.nowFunc().Sub(g.recoveryStartTime)
+	if elapsed >= g.config.RecoveryDuration {
+		return 0, true
+	}
+	return g.config.RecoveryDuration - elapsed, true
+}
+
 // Evaluate takes fresh resource signals, updates internal state, and optionally emits transitions.
 func (g *Governor) Evaluate(signals ResourceSignals) {
 	g.mu.Lock()
@@ -230,9 +245,9 @@ func (g *Governor) computeDimensionTargetState(dims DimensionSignals) (HostResou
 				prevCPU,
 				"CPU",
 			)
-			if dims.CPUConfidence == cgroup.CapacityUnknown && stateSeverity(evalState) < stateSeverity(prevCPU) {
+			if (dims.CPUConfidence == cgroup.CapacityUnknown || dims.CPUConfidence == cgroup.CapacityEstimated) && stateSeverity(evalState) < stateSeverity(prevCPU) {
 				cpuState = prevCPU
-				cpuReason = "CPU recovery held (unknown denominator confidence)"
+				cpuReason = fmt.Sprintf("CPU recovery held (%s denominator confidence)", dims.CPUConfidence)
 			} else {
 				cpuState = evalState
 				cpuReason = evalReason

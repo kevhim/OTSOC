@@ -65,11 +65,21 @@ type Config struct {
 	RetryDelay         time.Duration
 	EmergencySpillPath string
 	OnCommitted        func(ctx context.Context, ev *events.CanonicalEvent)
+	OnCommittedBatch   func(ctx context.Context, evs []*events.CanonicalEvent)
 	OnDropped          func(ev *events.CanonicalEvent, reason string, err error)
 	OnDLQ              func(ev *events.CanonicalEvent, reason string)
 	OnFatal            func(ev *events.CanonicalEvent, err error)
 	BeforeProcess      func(ctx context.Context, ev *events.CanonicalEvent)
 	TestInjectError    func(ctx context.Context, ev *events.CanonicalEvent) error
+}
+
+// BatchAccumulationMetrics exposes bounded ingestion micro-batch accumulation latency
+// separately from upstream EventQueue dwell time (Decision E).
+type BatchAccumulationMetrics struct {
+	BatchFlushesTotal     uint64  `json:"batch_flushes_total"`
+	BatchedEventsTotal    uint64  `json:"batched_events_total"`
+	AvgAccumulationWaitMS float64 `json:"avg_accumulation_wait_ms"`
+	MaxAccumulationWaitMS float64 `json:"max_accumulation_wait_ms"`
 }
 
 // Engine implements the single authoritative ingestion loop shared between production
@@ -85,6 +95,11 @@ type Engine struct {
 	recoveredDLQTotal       uint64
 	spilledDiskTotal        uint64
 	droppedTotal            uint64
+
+	batchFlushesTotal  uint64
+	batchedEventsTotal uint64
+	accumWaitTotalNS   int64
+	maxAccumWaitNS     int64
 }
 
 // NewEngine creates a new shared ingestion engine.
@@ -138,7 +153,41 @@ func (e *Engine) Accounting() IngestionOutcomeAccounting {
 	}
 }
 
+// BatchMetrics returns batch accumulation latency stats separately from EventQueue wait times.
+func (e *Engine) BatchMetrics() BatchAccumulationMetrics {
+	e.accMu.Lock()
+	defer e.accMu.Unlock()
+	var avgMS float64
+	if e.batchFlushesTotal > 0 {
+		avgMS = (float64(e.accumWaitTotalNS) / float64(e.batchFlushesTotal)) / float64(time.Millisecond)
+	}
+	return BatchAccumulationMetrics{
+		BatchFlushesTotal:     e.batchFlushesTotal,
+		BatchedEventsTotal:    e.batchedEventsTotal,
+		AvgAccumulationWaitMS: avgMS,
+		MaxAccumulationWaitMS: float64(e.maxAccumWaitNS) / float64(time.Millisecond),
+	}
+}
+
+func (e *Engine) recordBatchFlush(batchLen int, wait time.Duration) {
+	ns := wait.Nanoseconds()
+	if ns < 0 {
+		ns = 0
+	}
+	e.accMu.Lock()
+	e.batchFlushesTotal++
+	e.batchedEventsTotal += uint64(batchLen)
+	e.accumWaitTotalNS += ns
+	if ns > e.maxAccumWaitNS {
+		e.maxAccumWaitNS = ns
+	}
+	e.accMu.Unlock()
+}
+
 // Run drains centralEvents until closed, applying enrichment and durability boundaries.
+// When the backing store opts into SQLiteGroupWriter (Decision A), it coherently forms bounded
+// micro-batches (<= 32 events, <= 50ms from oldest eligible event per Decision E) and transparently
+// falls back to sequential synchronous processing whenever WriterEnabled() is false.
 func (e *Engine) Run(ctx, drainCtx context.Context, centralEvents <-chan *events.CanonicalEvent) {
 	for {
 		select {
@@ -148,9 +197,134 @@ func (e *Engine) Run(ctx, drainCtx context.Context, centralEvents <-chan *events
 				return
 			}
 
-			// Enrichment Boundary (Rule: tenant/site/asset identity injected before durability)
-			e.enrich(ev)
-			e.ProcessEvent(ctx, drainCtx, ev)
+			bs, hasBatch := e.db.(storage.CoordinatedBatchStore)
+			ctrl, hasCtrl := e.db.(storage.GroupWriterController)
+			if !(hasBatch && hasCtrl && ctrl.WriterEnabled() && e.cfg.TestInjectError == nil) {
+				// Default synchronous path untouched when SQLiteGroupWriter is disabled or bypassed.
+				e.enrich(ev)
+				e.ProcessEvent(ctx, drainCtx, ev)
+				continue
+			}
+
+			closedCh := e.runCoalescedBatchWindow(ctx, drainCtx, centralEvents, bs, ev)
+			if closedCh {
+				return
+			}
+		}
+	}
+}
+
+func (e *Engine) runCoalescedBatchWindow(
+	ctx, drainCtx context.Context,
+	centralEvents <-chan *events.CanonicalEvent,
+	bs storage.CoordinatedBatchStore,
+	first *events.CanonicalEvent,
+) bool {
+	oldestArrival := time.Now()
+	deadline := oldestArrival.Add(storage.DefaultGroupWriterAccumulationWait)
+
+	batch := make([]*events.CanonicalEvent, 0, storage.DefaultIngestBatchSize)
+	appendEv := func(ev *events.CanonicalEvent) {
+		e.enrich(ev)
+		e.recordIngest()
+		storeCtx := ctx
+		if ctx.Err() != nil {
+			storeCtx = drainCtx
+		}
+		if e.cfg.BeforeProcess != nil {
+			e.cfg.BeforeProcess(storeCtx, ev)
+		}
+		batch = append(batch, ev)
+	}
+	appendEv(first)
+
+	chClosed := false
+	// Drain immediately available items first.
+	for len(batch) < storage.DefaultIngestBatchSize {
+		select {
+		case next, ok := <-centralEvents:
+			if !ok {
+				chClosed = true
+				goto flushNow
+			}
+			appendEv(next)
+		default:
+			goto waitWindow
+		}
+	}
+	goto flushNow
+
+waitWindow:
+	if len(batch) < storage.DefaultIngestBatchSize && ctx.Err() == nil {
+		remaining := time.Until(deadline)
+		if remaining > 0 {
+			timer := time.NewTimer(remaining)
+		windowLoop:
+			for len(batch) < storage.DefaultIngestBatchSize {
+				select {
+				case next, ok := <-centralEvents:
+					if !ok {
+						chClosed = true
+						break windowLoop
+					}
+					appendEv(next)
+				case <-timer.C:
+					break windowLoop
+				case <-ctx.Done():
+					break windowLoop
+				}
+			}
+			timer.Stop()
+		}
+	}
+
+flushNow:
+	e.recordBatchFlush(len(batch), time.Since(oldestArrival))
+	e.flushBatch(ctx, drainCtx, bs, batch)
+	return chClosed
+}
+
+func (e *Engine) flushBatch(ctx, drainCtx context.Context, bs storage.CoordinatedBatchStore, batch []*events.CanonicalEvent) {
+	if len(batch) == 0 {
+		return
+	}
+	storeCtx := ctx
+	if ctx.Err() != nil {
+		storeCtx = drainCtx
+	}
+
+	itemErrs, batchErr := bs.StoreBatch(storeCtx, batch)
+	if errors.Is(batchErr, storage.ErrStoreFailedBeforeCommit) && errors.Is(batchErr, context.Canceled) && storeCtx == ctx {
+		storeCtx = drainCtx
+		itemErrs, batchErr = bs.StoreBatch(storeCtx, batch)
+	}
+	if batchErr != nil {
+		for _, ev := range batch {
+			e.handleStoreResult(ctx, drainCtx, storeCtx, ev, batchErr, true)
+		}
+		return
+	}
+
+	var committed []*events.CanonicalEvent
+	for i, ev := range batch {
+		var iErr error
+		if i < len(itemErrs) {
+			iErr = itemErrs[i]
+		}
+		if iErr == nil {
+			committed = append(committed, ev)
+			e.recordOutcome(OutcomeCommitted)
+			continue
+		}
+		e.handleStoreResult(ctx, drainCtx, storeCtx, ev, iErr, true)
+	}
+	if len(committed) > 0 {
+		if e.cfg.OnCommittedBatch != nil {
+			e.cfg.OnCommittedBatch(storeCtx, committed)
+		} else if e.cfg.OnCommitted != nil {
+			for _, ev := range committed {
+				e.cfg.OnCommitted(storeCtx, ev)
+			}
 		}
 	}
 }
@@ -190,11 +364,18 @@ func (e *Engine) ProcessEvent(ctx, drainCtx context.Context, ev *events.Canonica
 		e.cfg.BeforeProcess(storeCtx, ev)
 	}
 
+	return e.handleStoreResult(ctx, drainCtx, storeCtx, ev, nil, false)
+}
+
+func (e *Engine) handleStoreResult(ctx, drainCtx, storeCtx context.Context, ev *events.CanonicalEvent, initialErr error, haveInitial bool) EventOutcome {
 	var storeErr error
 	attempts := 0
 
 	for {
-		if e.cfg.TestInjectError != nil {
+		if haveInitial {
+			storeErr = initialErr
+			haveInitial = false
+		} else if e.cfg.TestInjectError != nil {
 			storeErr = e.cfg.TestInjectError(storeCtx, ev)
 		} else {
 			storeErr = e.db.Store(storeCtx, ev)

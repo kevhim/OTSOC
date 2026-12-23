@@ -213,16 +213,31 @@ func seqCoveredByGap(gaps []seqGapInterval, seq int64) bool {
 // recordStoredSequenceStateTx allocates the sequence ledger entry for a newly persisted event
 // inside the same transaction as events INSERT and agent_state.next_seq_no advancement.
 func (s *SQLiteStorage) recordStoredSequenceStateTx(ctx context.Context, tx *sql.Tx, deviceID, streamGenID string, ev *events.CanonicalEvent) error {
+	nonScannable, err := s.recordStoredSequenceStateCoreTx(ctx, tx, deviceID, streamGenID, ev, false)
+	if err != nil {
+		return err
+	}
+	if nonScannable {
+		if _, _, err := s.advanceWatermarkTx(ctx, tx, deviceID, streamGenID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SQLiteStorage) recordStoredSequenceStateCoreTx(ctx context.Context, tx sqlQueryRunner, deviceID, streamGenID string, ev *events.CanonicalEvent, watermarkEnsured bool) (bool, error) {
 	if deviceID == "" || streamGenID == "" || ev == nil || ev.SeqNo < 1 || ev.EventID == "" {
-		return fmt.Errorf("%w: invalid stream sequence identity for ledger allocation", ErrStoreFailedBeforeCommit)
+		return false, fmt.Errorf("%w: invalid stream sequence identity for ledger allocation", ErrStoreFailedBeforeCommit)
 	}
 	disposition := initialDispositionForEvent(ev)
 
-	if _, err := tx.ExecContext(ctx, `
-		INSERT OR IGNORE INTO detection_status_watermarks (device_id, stream_generation_id)
-		VALUES (?, ?)
-	`, deviceID, streamGenID); err != nil {
-		return fmt.Errorf("%w: initialize watermark row: %w", ErrStoreFailedBeforeCommit, err)
+	if !watermarkEnsured {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO detection_status_watermarks (device_id, stream_generation_id)
+			VALUES (?, ?)
+		`, deviceID, streamGenID); err != nil {
+			return false, fmt.Errorf("%w: initialize watermark row: %w", ErrStoreFailedBeforeCommit, err)
+		}
 	}
 
 	if _, err := tx.ExecContext(ctx, `
@@ -230,15 +245,10 @@ func (s *SQLiteStorage) recordStoredSequenceStateTx(ctx context.Context, tx *sql
 			device_id, stream_generation_id, seq_no, tenant_id, source_event_id, disposition, scan_status
 		) VALUES (?, ?, ?, ?, ?, ?, '')
 	`, deviceID, streamGenID, ev.SeqNo, ev.TenantID, ev.EventID, disposition); err != nil {
-		return fmt.Errorf("%w: insert sequence disposition state: %w", ErrStoreFailedBeforeCommit, err)
+		return false, fmt.Errorf("%w: insert sequence disposition state: %w", ErrStoreFailedBeforeCommit, err)
 	}
 
-	if disposition == SequenceDispositionNonScannable {
-		if _, _, err := s.advanceWatermarkTx(ctx, tx, deviceID, streamGenID); err != nil {
-			return err
-		}
-	}
-	return nil
+	return disposition == SequenceDispositionNonScannable, nil
 }
 
 type resolvedScanStatusTarget struct {
@@ -286,6 +296,19 @@ func validatePartialScanStatusIdentity(rec *interfaces.ScanStatusRecord) error {
 // resolveScanStatusTargetLocked verifies source event, tenant, device, stream generation,
 // sequence number, and scannability associations before allowing StoreScanStatus to proceed.
 func (s *SQLiteStorage) resolveScanStatusTargetLocked(ctx context.Context, rec *interfaces.ScanStatusRecord) (resolvedScanStatusTarget, error) {
+	return s.resolveScanStatusTargetOn(ctx, s.db, rec)
+}
+
+func (s *SQLiteStorage) resolveScanStatusTargetOn(ctx context.Context, q sqlQueryRunner, rec *interfaces.ScanStatusRecord) (resolvedScanStatusTarget, error) {
+	return s.resolveScanStatusTargetWithStmts(ctx, q, rec, nil, nil, nil)
+}
+
+func (s *SQLiteStorage) resolveScanStatusTargetWithStmts(
+	ctx context.Context,
+	q sqlQueryRunner,
+	rec *interfaces.ScanStatusRecord,
+	seqStmt, evStmt, dlqStmt *sql.Stmt,
+) (resolvedScanStatusTarget, error) {
 	if err := validatePartialScanStatusIdentity(rec); err != nil {
 		return resolvedScanStatusTarget{}, err
 	}
@@ -296,12 +319,18 @@ func (s *SQLiteStorage) resolveScanStatusTargetLocked(ctx context.Context, rec *
 	var authSeq int64
 
 	// 1. Check active/out-of-prefix ledger row first.
-	err := s.db.QueryRowContext(ctx, `
+	var row *sql.Row
+	if seqStmt != nil {
+		row = seqStmt.QueryRowContext(ctx, rec.SourceEventID)
+	} else {
+		row = q.QueryRowContext(ctx, `
 		SELECT device_id, stream_generation_id, seq_no, tenant_id, disposition
 		FROM detection_sequence_states
 		WHERE source_event_id = ?
 		LIMIT 1
-	`, rec.SourceEventID).Scan(&authDev, &authGen, &authSeq, &authTenant, &authDisposition)
+	`, rec.SourceEventID)
+	}
+	err := row.Scan(&authDev, &authGen, &authSeq, &authTenant, &authDisposition)
 	if err == nil {
 		foundSource = true
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -309,11 +338,19 @@ func (s *SQLiteStorage) resolveScanStatusTargetLocked(ctx context.Context, rec *
 	}
 
 	// 2. Check events and dead_letter_queue (covers both in-queue rows and already-watermarked <= W rows).
-	for _, tbl := range []string{"events", "dead_letter_queue"} {
+	for idx, tbl := range []string{"events", "dead_letter_queue"} {
 		var rowDev, rowGen, rowPayload string
 		var rowSeq int64
-		q := fmt.Sprintf("SELECT device_id, COALESCE(stream_generation_id, ''), seq_no, payload FROM %s WHERE event_id = ? LIMIT 1", tbl)
-		rowErr := s.db.QueryRowContext(ctx, q, rec.SourceEventID).Scan(&rowDev, &rowGen, &rowSeq, &rowPayload)
+		var tblRow *sql.Row
+		if idx == 0 && evStmt != nil {
+			tblRow = evStmt.QueryRowContext(ctx, rec.SourceEventID)
+		} else if idx == 1 && dlqStmt != nil {
+			tblRow = dlqStmt.QueryRowContext(ctx, rec.SourceEventID)
+		} else {
+			qSQL := fmt.Sprintf("SELECT device_id, COALESCE(stream_generation_id, ''), seq_no, payload FROM %s WHERE event_id = ? LIMIT 1", tbl)
+			tblRow = q.QueryRowContext(ctx, qSQL, rec.SourceEventID)
+		}
+		rowErr := tblRow.Scan(&rowDev, &rowGen, &rowSeq, &rowPayload)
 		if rowErr == nil {
 			parsed := parsePayloadForLoss(rowPayload)
 			if !foundSource {
@@ -382,7 +419,7 @@ func (s *SQLiteStorage) resolveScanStatusTargetLocked(ctx context.Context, rec *
 	// and do not fabricate a transition for an uncommitted sequence.
 	if rec.DeviceID != "" && rec.StreamGenerationID != "" && rec.SeqNo > 0 {
 		var rowEventID, rowTenant, rowDisp string
-		lErr := s.db.QueryRowContext(ctx, `
+		lErr := q.QueryRowContext(ctx, `
 			SELECT source_event_id, tenant_id, disposition
 			FROM detection_sequence_states
 			WHERE device_id = ? AND stream_generation_id = ? AND seq_no = ?
@@ -410,12 +447,12 @@ func (s *SQLiteStorage) resolveScanStatusTargetLocked(ctx context.Context, rec *
 		// Allow idempotent re-update only if sequence was already resolved by watermark AND scan status already exists.
 		var prefixSeq int64
 		var existsStatus int
-		wErr := s.db.QueryRowContext(ctx, `
+		wErr := q.QueryRowContext(ctx, `
 			SELECT contiguous_prefix_seq
 			FROM detection_status_watermarks
 			WHERE device_id = ? AND stream_generation_id = ?
 		`, rec.DeviceID, rec.StreamGenerationID).Scan(&prefixSeq)
-		_ = s.db.QueryRowContext(ctx, `
+		_ = q.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM detection_scan_status WHERE tenant_id = ? AND source_event_id = ?
 		`, rec.TenantID, rec.SourceEventID).Scan(&existsStatus)
 		if wErr == nil && rec.SeqNo <= prefixSeq && existsStatus > 0 {
@@ -439,6 +476,17 @@ func (s *SQLiteStorage) markSequenceScannedTx(ctx context.Context, tx *sql.Tx, t
 	if !target.hasStream {
 		return nil
 	}
+	if err := s.markSequenceScannedCoreTx(ctx, tx, target, sourceEventID, tenantID, scanStatus); err != nil {
+		return err
+	}
+	_, _, err := s.advanceWatermarkTx(ctx, tx, target.deviceID, target.streamGenID)
+	return err
+}
+
+func (s *SQLiteStorage) markSequenceScannedCoreTx(ctx context.Context, tx sqlQueryRunner, target resolvedScanStatusTarget, sourceEventID, tenantID, scanStatus string) error {
+	if !target.hasStream {
+		return nil
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE detection_sequence_states
@@ -451,9 +499,7 @@ func (s *SQLiteStorage) markSequenceScannedTx(ctx context.Context, tx *sql.Tx, t
 	`, scanStatus, target.deviceID, target.streamGenID, target.seqNo, sourceEventID, tenantID, tenantID); err != nil {
 		return fmt.Errorf("update sequence disposition to SCANNED: %w", err)
 	}
-
-	_, _, err := s.advanceWatermarkTx(ctx, tx, target.deviceID, target.streamGenID)
-	return err
+	return nil
 }
 
 type quotaPrunedCandidate struct {
@@ -544,7 +590,7 @@ func (s *SQLiteStorage) applyQuotaPrunedDispositionsTx(ctx context.Context, tx *
 // while each next sequence has a terminal disposition (SCANNED, PRUNED_UNSCANNED, NON_SCANNABLE)
 // and is not covered by any unresolved gap, folds counts into detection_status_watermarks,
 // and deletes only the represented <= newW ledger rows inside the same transaction.
-func (s *SQLiteStorage) advanceWatermarkTx(ctx context.Context, tx *sql.Tx, deviceID, streamGenID string) (int64, int64, error) {
+func (s *SQLiteStorage) advanceWatermarkTx(ctx context.Context, tx sqlQueryRunner, deviceID, streamGenID string) (int64, int64, error) {
 	if deviceID == "" || streamGenID == "" {
 		return 0, 0, nil
 	}
@@ -927,23 +973,28 @@ func (s *SQLiteStorage) InspectSequenceLedger(ctx context.Context) (*SequenceLed
 }
 
 func (s *SQLiteStorage) inspectSequenceLedgerLocked(ctx context.Context) (*SequenceLedgerSummary, error) {
+	return s.inspectSequenceLedgerOn(ctx, s.db)
+}
+
+func (s *SQLiteStorage) inspectSequenceLedgerOn(ctx context.Context, q sqlQueryRunner) (*SequenceLedgerSummary, error) {
+	curGenID := s.currentStreamGenerationID()
 	summary := &SequenceLedgerSummary{
 		DeviceID:           s.deviceID,
-		StreamGenerationID: s.streamGenerationID,
+		StreamGenerationID: curGenID,
 		Bounds:             s.sequenceBounds,
 		LedgerHardBounded:  s.sequenceBounds.MaxPendingPrefixWindow > 0 && s.sequenceBounds.MaxExceptionalSequenceRecords > 0,
 	}
 
 	var migInt int
 	var activeNextSeq int64
-	if err := s.db.QueryRowContext(ctx, `
+	if err := q.QueryRowContext(ctx, `
 		SELECT COALESCE(sequence_ledger_migrated, 0), next_seq_no
 		FROM agent_state WHERE id = 1
 	`).Scan(&migInt, &activeNextSeq); err == nil {
 		summary.SequenceLedgerMigrated = (migInt != 0)
 	}
 
-	wRows, err := s.db.QueryContext(ctx, `
+	wRows, err := q.QueryContext(ctx, `
 		SELECT device_id, stream_generation_id, contiguous_prefix_seq,
 		       scanned_total, pruned_unscanned_total, non_scannable_total, updated_at
 		FROM detection_status_watermarks
@@ -971,7 +1022,7 @@ func (s *SQLiteStorage) inspectSequenceLedgerLocked(ctx context.Context) (*Seque
 	}
 	wRows.Close()
 
-	stRows, err := s.db.QueryContext(ctx, `
+	stRows, err := q.QueryContext(ctx, `
 		SELECT device_id, stream_generation_id, seq_no, tenant_id, source_event_id,
 		       disposition, scan_status, created_at, updated_at
 		FROM detection_sequence_states
@@ -999,7 +1050,7 @@ func (s *SQLiteStorage) inspectSequenceLedgerLocked(ctx context.Context) (*Seque
 	}
 	stRows.Close()
 
-	gRows, err := s.db.QueryContext(ctx, `
+	gRows, err := q.QueryContext(ctx, `
 		SELECT device_id, stream_generation_id, seq_start, seq_end, disposition, gap_reason, detected_at
 		FROM detection_sequence_gaps
 		ORDER BY device_id ASC, stream_generation_id ASC, seq_start ASC
@@ -1095,7 +1146,7 @@ func (s *SQLiteStorage) inspectSequenceLedgerLocked(ctx context.Context) (*Seque
 			w.BlockedAtSeq = expectedNext
 			w.BlockReason = "SEQUENCE_GAP"
 			hasBlockerAtExpected = true
-		} else if w.DeviceID == s.deviceID && w.StreamGenerationID == s.streamGenerationID && activeNextSeq > expectedNext && len(gList) > 0 {
+		} else if w.DeviceID == s.deviceID && w.StreamGenerationID == curGenID && activeNextSeq > expectedNext && len(gList) > 0 {
 			w.BlockedAtSeq = expectedNext
 			w.BlockReason = "LEGACY_UNRESOLVED_GAP"
 			hasBlockerAtExpected = true
@@ -1176,7 +1227,11 @@ func (s *SQLiteStorage) GetSequenceDisposition(ctx context.Context, deviceID, st
 
 // evaluatePrefixBlockageSignalLocked computes the threshold-free prefix blockage signal outside locks.
 func (s *SQLiteStorage) evaluatePrefixBlockageSignalLocked(ctx context.Context, trigger string) (*health.Signal, error) {
-	sum, err := s.inspectSequenceLedgerLocked(ctx)
+	return s.evaluatePrefixBlockageSignalOn(ctx, s.db, trigger)
+}
+
+func (s *SQLiteStorage) evaluatePrefixBlockageSignalOn(ctx context.Context, q sqlQueryRunner, trigger string) (*health.Signal, error) {
+	sum, err := s.inspectSequenceLedgerOn(ctx, q)
 	if err != nil {
 		return nil, err
 	}

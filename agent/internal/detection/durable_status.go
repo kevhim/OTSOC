@@ -240,6 +240,28 @@ WHERE tenant_id = ? AND source_event_id = ?
 	}, nil
 }
 
+func scanStatusRecordFromResult(res *ScanResult) *interfaces.ScanStatusRecord {
+	if res == nil {
+		return nil
+	}
+	return &interfaces.ScanStatusRecord{
+		Status:             string(res.Status),
+		SourceEventID:      res.SourceEventID,
+		TenantID:           res.TenantID,
+		DeviceID:           res.DeviceID,
+		StreamGenerationID: res.StreamGenerationID,
+		SeqNo:              res.SeqNo,
+		TotalRules:         res.TotalRules,
+		RulesEvaluated:     res.RulesEvaluated,
+		RulesSkipped:       res.RulesSkipped,
+		RulesTimedOut:      res.RulesTimedOut,
+		FindingsCount:      res.FindingsCount,
+		PartialReasons:     res.PartialReasons,
+		DurationMS:         res.ScanDuration.Milliseconds(),
+		Errors:             res.Errors,
+	}
+}
+
 // RecordDurableScanStatus persists the ScanResult using the provided storage interface.
 // Production storage implementations satisfying interfaces.ScanStatusStore serialize status
 // persistence under storage locks and enforce unified disk quota accounting.
@@ -249,22 +271,7 @@ func RecordDurableScanStatus(ctx context.Context, db interfaces.Storage, res *Sc
 	}
 
 	if statusStore, ok := db.(interfaces.ScanStatusStore); ok && res != nil {
-		return statusStore.StoreScanStatus(ctx, &interfaces.ScanStatusRecord{
-			Status:             string(res.Status),
-			SourceEventID:      res.SourceEventID,
-			TenantID:           res.TenantID,
-			DeviceID:           res.DeviceID,
-			StreamGenerationID: res.StreamGenerationID,
-			SeqNo:              res.SeqNo,
-			TotalRules:         res.TotalRules,
-			RulesEvaluated:     res.RulesEvaluated,
-			RulesSkipped:       res.RulesSkipped,
-			RulesTimedOut:      res.RulesTimedOut,
-			FindingsCount:      res.FindingsCount,
-			PartialReasons:     res.PartialReasons,
-			DurationMS:         res.ScanDuration.Milliseconds(),
-			Errors:             res.Errors,
-		})
+		return statusStore.StoreScanStatus(ctx, scanStatusRecordFromResult(res))
 	}
 
 	provider, ok := db.(sqlDBProvider)

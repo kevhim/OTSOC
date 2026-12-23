@@ -3,6 +3,7 @@ package governor
 import (
 	"context"
 	"errors"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,16 @@ const (
 	// DefaultIngestionBatchTriggerInterval triggers a coalesced supervisor hint
 	// every N committed ingestion events without blocking ingestion.
 	DefaultIngestionBatchTriggerInterval = 200
+
+	// DefaultCoordinatorStepBudget defines the practical soft execution budget
+	// for a single serial Coordinator.Step call (<1 ms typical OS/procfs sampling).
+	// Exceeding this threshold emits a diagnostic warning without spawning concurrent Steps.
+	DefaultCoordinatorStepBudget = 500 * time.Millisecond
+
+	// DefaultSupervisorStopWarnTimeout defines the shutdown diagnostic wait budget
+	// before logging an explicit fail-stop warning if a provider ignores ctx.Done().
+	// Stop still waits on wg.Wait() so SQLite Storage.Close() never races an active Step.
+	DefaultSupervisorStopWarnTimeout = 5 * time.Second
 )
 
 var (
@@ -42,6 +53,8 @@ type SupervisorConfig struct {
 	EmergencyBypassCooldown time.Duration
 	SupervisoryCeiling      time.Duration
 	RecoveryDuration        time.Duration
+	StepBudget              time.Duration
+	StopWarnTimeout         time.Duration
 	NowFunc                 func() time.Time
 	RuntimeSignalsFunc      func() RuntimeSignals
 	OnStep                  func(StepResult, error)
@@ -70,6 +83,12 @@ func normalizeSupervisorConfig(cfg SupervisorConfig, coord *Coordinator) Supervi
 	if cfg.NowFunc == nil {
 		cfg.NowFunc = time.Now
 	}
+	if cfg.StepBudget <= 0 {
+		cfg.StepBudget = DefaultCoordinatorStepBudget
+	}
+	if cfg.StopWarnTimeout <= 0 {
+		cfg.StopWarnTimeout = DefaultSupervisorStopWarnTimeout
+	}
 	if cfg.RuntimeSignalsFunc == nil {
 		cfg.RuntimeSignalsFunc = func() RuntimeSignals {
 			return RuntimeSignals{NetworkState: NetworkUnknown}
@@ -86,9 +105,11 @@ type SupervisorStats struct {
 	UrgentBypasses      uint64
 	UrgentDeferred      uint64
 	StepsExecuted       uint64
+	StepsOverBudget     uint64
 	SupervisoryBeats    uint64
 	RecoveryTimersFired uint64
 	LastStepAt          time.Time
+	LastStepDuration    time.Duration
 	LastTriggerReason   string
 	Running             bool
 }
@@ -101,8 +122,9 @@ type Supervisor struct {
 	coordinator *Coordinator
 	cfg         SupervisorConfig
 
-	notifyCh chan struct{}
-	stopCh   chan struct{}
+	notifyCh   chan struct{}
+	stopCh     chan struct{}
+	stopDoneCh chan struct{}
 
 	mu         sync.Mutex
 	started    bool
@@ -121,9 +143,11 @@ type Supervisor struct {
 	urgentBypasses      atomic.Uint64
 	urgentDeferred      atomic.Uint64
 	stepsExecuted       atomic.Uint64
+	stepsOverBudget     atomic.Uint64
 	supervisoryBeats    atomic.Uint64
 	recoveryTimersFired atomic.Uint64
 	lastStepUnixNano    atomic.Int64
+	lastStepDurNs       atomic.Int64
 }
 
 // NewSupervisor constructs a production governor supervisor wrapping coord.
@@ -137,6 +161,7 @@ func NewSupervisor(coord *Coordinator, cfg SupervisorConfig) (*Supervisor, error
 		cfg:         norm,
 		notifyCh:    make(chan struct{}, 1),
 		stopCh:      make(chan struct{}),
+		stopDoneCh:  make(chan struct{}),
 	}
 	s.lastReasonVal.Store("")
 	return s, nil
@@ -151,7 +176,9 @@ func (s *Supervisor) TryTrigger(reason string, urgent bool) {
 		return
 	}
 	if reason != "" {
-		s.lastReasonVal.Store(reason)
+		if cur, _ := s.lastReasonVal.Load().(string); cur != reason {
+			s.lastReasonVal.Store(reason)
+		}
 	}
 	if urgent {
 		s.urgentPending.Store(true)
@@ -193,9 +220,12 @@ func (s *Supervisor) Start(ctx context.Context) error {
 
 // Stop deterministically cancels the supervisor, joins its goroutine after any
 // active Coordinator.Step finishes, and guarantees zero post-return Step calls.
+// If an active provider ignores ctx.Done() past StopWarnTimeout, an operational fail-stop
+// error is logged while still waiting on wg.Wait() so Storage.Close() cannot race.
 func (s *Supervisor) Stop() error {
 	s.mu.Lock()
 	s.stopped.Store(true)
+	wasStarted := s.started
 	s.stopOnce.Do(func() {
 		close(s.stopCh)
 	})
@@ -204,7 +234,23 @@ func (s *Supervisor) Stop() error {
 	}
 	s.mu.Unlock()
 
-	s.wg.Wait()
+	if wasStarted {
+		warnTimeout := s.cfg.StopWarnTimeout
+		if warnTimeout <= 0 {
+			warnTimeout = DefaultSupervisorStopWarnTimeout
+		}
+		warnTimer := time.NewTimer(warnTimeout)
+		defer warnTimer.Stop()
+		select {
+		case <-s.stopDoneCh:
+			s.wg.Wait()
+		case <-warnTimer.C:
+			log.Printf("ERROR: [Governor Supervisor] Shutdown fail-stop warning: active Coordinator.Step exceeded %v wait budget; preserving storage lock until Step returns or external supervisor escalates (SIGKILL)", warnTimeout)
+			s.wg.Wait()
+		}
+	} else {
+		s.wg.Wait()
+	}
 	s.running.Store(false)
 	return nil
 }
@@ -224,9 +270,11 @@ func (s *Supervisor) Stats() SupervisorStats {
 		UrgentBypasses:      s.urgentBypasses.Load(),
 		UrgentDeferred:      s.urgentDeferred.Load(),
 		StepsExecuted:       s.stepsExecuted.Load(),
+		StepsOverBudget:     s.stepsOverBudget.Load(),
 		SupervisoryBeats:    s.supervisoryBeats.Load(),
 		RecoveryTimersFired: s.recoveryTimersFired.Load(),
 		LastStepAt:          lastStep,
+		LastStepDuration:    time.Duration(s.lastStepDurNs.Load()),
 		LastTriggerReason:   reason,
 		Running:             s.running.Load(),
 	}
@@ -282,6 +330,7 @@ func (m *managedTimer) channel() <-chan time.Time {
 func (s *Supervisor) runLoop(ctx context.Context) {
 	defer func() {
 		s.running.Store(false)
+		close(s.stopDoneCh)
 		s.wg.Done()
 	}()
 
@@ -315,8 +364,15 @@ func (s *Supervisor) runLoop(ctx context.Context) {
 		// Urgent retries are superseded whenever a real step runs.
 		urgentRetryTimer.stop()
 
+		stepStartedAt := time.Now()
 		sigs := s.cfg.RuntimeSignalsFunc()
 		res, err := s.coordinator.Step(ctx, sigs)
+		stepDur := time.Since(stepStartedAt)
+		if stepDur > s.cfg.StepBudget && ctx.Err() == nil && !s.stopped.Load() {
+			s.stepsOverBudget.Add(1)
+			log.Printf("WARN: [Governor Supervisor] Coordinator.Step exceeded execution budget (%v > %v; reason=%s) — serial contract preserved (no concurrent Steps)",
+				stepDur, s.cfg.StepBudget, reason)
+		}
 		if ctx.Err() != nil || s.stopped.Load() {
 			return
 		}
@@ -324,9 +380,12 @@ func (s *Supervisor) runLoop(ctx context.Context) {
 		now := s.cfg.NowFunc()
 		lastStepAt = now
 		s.lastStepUnixNano.Store(now.UTC().UnixNano())
+		s.lastStepDurNs.Store(stepDur.Nanoseconds())
 		s.stepsExecuted.Add(1)
 		if reason != "" {
-			s.lastReasonVal.Store(reason)
+			if cur, _ := s.lastReasonVal.Load().(string); cur != reason {
+				s.lastReasonVal.Store(reason)
+			}
 		}
 
 		if s.cfg.OnStep != nil {
@@ -335,9 +394,18 @@ func (s *Supervisor) runLoop(ctx context.Context) {
 
 		ceilingTimer.reset(s.cfg.SupervisoryCeiling)
 
-		if res.GovernorState != StateNormal {
-			if !recoveryTimer.active {
-				recoveryTimer.reset(s.cfg.RecoveryDuration)
+		if res.GovernorState != StateNormal && s.coordinator != nil && s.coordinator.governor != nil {
+			if rem, pending := s.coordinator.governor.RecoveryRemaining(); pending {
+				cushion := s.cfg.RecoveryDuration / 10
+				if cushion > 25*time.Millisecond {
+					cushion = 25 * time.Millisecond
+				}
+				if cushion < 5*time.Millisecond {
+					cushion = 5 * time.Millisecond
+				}
+				recoveryTimer.reset(rem + cushion)
+			} else {
+				recoveryTimer.stop()
 			}
 		} else {
 			recoveryTimer.stop()

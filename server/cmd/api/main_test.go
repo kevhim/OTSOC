@@ -242,3 +242,31 @@ func TestNewServerMux_RetentionReadiness_LivePostgresIntegration(t *testing.T) {
 		t.Fatalf("expected 2 PostgreSQL scan status rows untouched after HTTP GETs, got %d", totalRows)
 	}
 }
+
+func TestNewServerMux_RegistersIngestAndScanStatusRoutes(t *testing.T) {
+	mux := newServerMux(
+		api.NewIngestHandler(nil),
+		api.NewScanStatusHandler(nil),
+		api.NewScanStatusReceiptHandler(nil),
+		api.NewRetentionReadinessHandler(nil),
+		nil,
+	)
+
+	// Prove /v1/ingest, /v1/scan-statuses, and /v1/scan-statuses/receipts are registered (return 405 on GET, not 404).
+	for _, path := range []string{"/v1/ingest", "/v1/scan-statuses", "/v1/scan-statuses/receipts"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("expected route %s to be registered (405 on GET), got HTTP %d", path, rec.Code)
+		}
+	}
+
+	// Prove POST /v1/scan-statuses & /v1/scan-statuses/receipts reach handler validation (400 without tenant_id, not 404).
+	for _, path := range []string{"/v1/scan-statuses", "/v1/scan-statuses/receipts"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected POST %s to reach handler validation (400), got HTTP %d", path, rec.Code)
+		}
+	}
+}

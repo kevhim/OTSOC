@@ -318,8 +318,17 @@ func (s *SQLiteStorage) AckScanStatus(ctx context.Context, statusID string) erro
 	if statusID == "" {
 		return interfaces.ErrScanStatusNotFound
 	}
+	if w := s.activeWriter(); w != nil {
+		if err := w.ackScanStatusSingle(ctx, statusID); !w.shouldFallbackOnRollback(err) {
+			return err
+		}
+	}
 
 	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.AckScanStatus(ctx, statusID)
+	}
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return errors.New("DEGRADED_STORAGE: DB not initialized")
@@ -331,8 +340,15 @@ func (s *SQLiteStorage) AckScanStatus(ctx context.Context, statusID string) erro
 	}
 	defer tx.Rollback()
 
+	if err := s.ackScanStatusSingleInTx(ctx, tx, statusID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStorage) ackScanStatusSingleInTx(ctx context.Context, tx sqlQueryRunner, statusID string) error {
 	var acked int
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		SELECT status_acked
 		FROM detection_scan_status
 		WHERE status_id = ?
@@ -344,7 +360,7 @@ func (s *SQLiteStorage) AckScanStatus(ctx context.Context, statusID string) erro
 		return fmt.Errorf("lookup scan status %s for ACK: %w", statusID, err)
 	}
 	if acked == 1 {
-		return tx.Commit()
+		return nil
 	}
 
 	res, err := tx.ExecContext(ctx, `
@@ -368,8 +384,7 @@ func (s *SQLiteStorage) AckScanStatus(ctx context.Context, statusID string) erro
 			return fmt.Errorf("injected scan status ACK fault: %w", err)
 		}
 	}
-
-	return tx.Commit()
+	return nil
 }
 
 // IsScanStatusCompactable reports whether an existing scan status row has received explicit
@@ -702,18 +717,12 @@ const (
 // stream-attributed scan statuses whose retry deadline has elapsed. Existing DB rows that exceed
 // canonical payload bounds are transitioned to PERMANENT_OVERSIZED rather than retried endlessly.
 func (s *SQLiteStorage) GetPendingScanStatuses(ctx context.Context, limit int) ([]*events.DurableScanStatus, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil, errors.New("DEGRADED_STORAGE: DB not initialized")
-	}
 	if limit <= 0 {
 		limit = 50
 	} else if limit > 100 {
 		limit = 100
 	}
 
-	nowStr := s.getClock().UTC().Format("2006-01-02 15:04:05")
 	type oversizedRow struct {
 		statusID string
 		tenantID string
@@ -725,14 +734,21 @@ func (s *SQLiteStorage) GetPendingScanStatuses(ctx context.Context, limit int) (
 		out = nil
 		var oversized []oversizedRow
 
+		s.mu.Lock()
+		if s.db == nil {
+			s.mu.Unlock()
+			return nil, errors.New("DEGRADED_STORAGE: DB not initialized")
+		}
+		nowStr := s.getClock().UTC().Format("2006-01-02 15:04:05")
+
 		rows, err := s.db.QueryContext(ctx, `
 			SELECT status_id, tenant_id, device_id, stream_generation_id, source_event_id, source_seq_no,
 			       scan_status, total_rules, rules_evaluated, rules_skipped, rules_timed_out,
 			       findings_count, partial_reasons, errors, duration_ms
 			FROM detection_scan_status
 			WHERE status_acked = 0
-			  AND COALESCE(transport_conflict, 0) = 0
-			  AND COALESCE(transport_state, 'PENDING') IN ('PENDING', 'RETRY_WAIT')
+			  AND transport_conflict = 0
+			  AND transport_state IN ('PENDING', 'RETRY_WAIT')
 			  AND device_id != ''
 			  AND stream_generation_id != ''
 			  AND source_seq_no >= 1
@@ -741,6 +757,7 @@ func (s *SQLiteStorage) GetPendingScanStatuses(ctx context.Context, limit int) (
 			LIMIT ?
 		`, nowStr, limit)
 		if err != nil {
+			s.mu.Unlock()
 			return nil, fmt.Errorf("query pending scan statuses: %w", err)
 		}
 
@@ -753,17 +770,20 @@ func (s *SQLiteStorage) GetPendingScanStatuses(ctx context.Context, limit int) (
 				&st.FindingsCount, &partialJSON, &errsJSON, &st.DurationMS,
 			); scanErr != nil {
 				rows.Close()
+				s.mu.Unlock()
 				return nil, fmt.Errorf("scan pending scan status: %w", scanErr)
 			}
 			if partialJSON != "" {
 				if jErr := json.Unmarshal([]byte(partialJSON), &st.PartialReasons); jErr != nil {
 					rows.Close()
+					s.mu.Unlock()
 					return nil, fmt.Errorf("decode scan status partial_reasons: %w", jErr)
 				}
 			}
 			if errsJSON != "" {
 				if jErr := json.Unmarshal([]byte(errsJSON), &st.Errors); jErr != nil {
 					rows.Close()
+					s.mu.Unlock()
 					return nil, fmt.Errorf("decode scan status errors: %w", jErr)
 				}
 			}
@@ -780,30 +800,47 @@ func (s *SQLiteStorage) GetPendingScanStatuses(ctx context.Context, limit int) (
 		}
 		if rErr := rows.Err(); rErr != nil {
 			rows.Close()
+			s.mu.Unlock()
 			return nil, rErr
 		}
 		rows.Close()
 
 		if len(oversized) > 0 {
-			tx, txErr := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
-			if txErr != nil {
-				return nil, fmt.Errorf("begin oversized quarantine tx: %w", txErr)
-			}
-			for _, ov := range oversized {
-				if _, upErr := tx.ExecContext(ctx, `
-					UPDATE detection_scan_status
-					SET transport_state = 'PERMANENT_OVERSIZED',
-					    next_transport_attempt_at = NULL,
-					    last_transport_error = ?
-					WHERE status_id = ? AND tenant_id = ? AND status_acked = 0
-				`, ov.reason, ov.statusID, ov.tenantID); upErr != nil {
-					_ = tx.Rollback()
-					return nil, fmt.Errorf("mark oversized scan status %s: %w", ov.statusID, upErr)
+			if w := s.activeWriter(); w != nil {
+				// Release s.mu before dispatching writes to writerLoop so writerLoop never contends with s.mu.
+				s.mu.Unlock()
+				for _, ov := range oversized {
+					if qErr := w.markScanStatusTransportPermanentFailure(ctx, ov.tenantID, ov.statusID, "", interfaces.ScanStatusTransportStatePermanentOversized, ov.reason); qErr != nil {
+						return nil, fmt.Errorf("mark oversized scan status %s: %w", ov.statusID, qErr)
+					}
 				}
+			} else {
+				tx, txErr := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+				if txErr != nil {
+					s.mu.Unlock()
+					return nil, fmt.Errorf("begin oversized quarantine tx: %w", txErr)
+				}
+				for _, ov := range oversized {
+					if _, upErr := tx.ExecContext(ctx, `
+						UPDATE detection_scan_status
+						SET transport_state = 'PERMANENT_OVERSIZED',
+						    next_transport_attempt_at = NULL,
+						    last_transport_error = ?
+						WHERE status_id = ? AND tenant_id = ? AND status_acked = 0
+					`, ov.reason, ov.statusID, ov.tenantID); upErr != nil {
+						_ = tx.Rollback()
+						s.mu.Unlock()
+						return nil, fmt.Errorf("mark oversized scan status %s: %w", ov.statusID, upErr)
+					}
+				}
+				if cErr := tx.Commit(); cErr != nil {
+					s.mu.Unlock()
+					return nil, fmt.Errorf("commit oversized quarantine tx: %w", cErr)
+				}
+				s.mu.Unlock()
 			}
-			if cErr := tx.Commit(); cErr != nil {
-				return nil, fmt.Errorf("commit oversized quarantine tx: %w", cErr)
-			}
+		} else {
+			s.mu.Unlock()
 		}
 
 		if len(out) > 0 || len(oversized) == 0 {
@@ -830,26 +867,40 @@ type scanStatusTransportState struct {
 
 // loadScanStatusTransportStateTx inspects the current durable row inside a serializable tx
 // and recomputes its canonical PayloadSHA256 so stale in-flight HTTP outcomes never overwrite newer mutations.
-func loadScanStatusTransportStateTx(ctx context.Context, tx *sql.Tx, statusID, tenantID, deviceID string) (*scanStatusTransportState, bool, error) {
-	query := `
-		SELECT status_id, tenant_id, device_id, stream_generation_id, source_event_id, source_seq_no,
-		       scan_status, total_rules, rules_evaluated, rules_skipped, rules_timed_out,
-		       findings_count, partial_reasons, errors, duration_ms,
-		       COALESCE(status_acked, 0), COALESCE(transport_conflict, 0), COALESCE(transport_attempt_count, 0),
-		       COALESCE(transport_state, 'PENDING')
-		FROM detection_scan_status
-		WHERE status_id = ? AND tenant_id = ?`
-	args := []interface{}{statusID, tenantID}
-	if deviceID != "" {
-		query += ` AND device_id = ?`
-		args = append(args, deviceID)
+func loadScanStatusTransportStateTx(ctx context.Context, tx sqlQueryRunner, statusID, tenantID, deviceID string) (*scanStatusTransportState, bool, error) {
+	return loadScanStatusTransportStateWithStmt(ctx, tx, statusID, tenantID, deviceID, nil)
+}
+
+func loadScanStatusTransportStateWithStmt(ctx context.Context, tx sqlQueryRunner, statusID, tenantID, deviceID string, stmt *sql.Stmt) (*scanStatusTransportState, bool, error) {
+	var row *sql.Row
+	if stmt != nil {
+		if deviceID != "" {
+			row = stmt.QueryRowContext(ctx, statusID, tenantID, deviceID)
+		} else {
+			row = stmt.QueryRowContext(ctx, statusID, tenantID)
+		}
+	} else {
+		query := `
+			SELECT status_id, tenant_id, device_id, stream_generation_id, source_event_id, source_seq_no,
+			       scan_status, total_rules, rules_evaluated, rules_skipped, rules_timed_out,
+			       findings_count, partial_reasons, errors, duration_ms,
+			       COALESCE(status_acked, 0), COALESCE(transport_conflict, 0), COALESCE(transport_attempt_count, 0),
+			       COALESCE(transport_state, 'PENDING')
+			FROM detection_scan_status
+			WHERE status_id = ? AND tenant_id = ?`
+		args := []interface{}{statusID, tenantID}
+		if deviceID != "" {
+			query += ` AND device_id = ?`
+			args = append(args, deviceID)
+		}
+		row = tx.QueryRowContext(ctx, query, args...)
 	}
 
 	var cur events.DurableScanStatus
 	var partialJSON, errsJSON string
 	var ackedInt, conflictInt, attemptCount int
 	var transportState string
-	err := tx.QueryRowContext(ctx, query, args...).Scan(
+	err := row.Scan(
 		&cur.StatusID, &cur.TenantID, &cur.DeviceID, &cur.StreamGenerationID, &cur.SourceEventID, &cur.SourceSeqNo,
 		&cur.ScanStatus, &cur.TotalRules, &cur.RulesEvaluated, &cur.RulesSkipped, &cur.RulesTimedOut,
 		&cur.FindingsCount, &partialJSON, &errsJSON, &cur.DurationMS,
@@ -906,8 +957,17 @@ func (s *SQLiteStorage) AckScanStatusBatch(ctx context.Context, tenantID, device
 	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(deviceID) == "" {
 		return fmt.Errorf("tenant_id and device_id are required for ACK batch")
 	}
+	if w := s.activeWriter(); w != nil {
+		if err := w.ackScanStatusBatch(ctx, tenantID, deviceID, acked); !w.shouldFallbackOnRollback(err) {
+			return err
+		}
+	}
 
 	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.AckScanStatusBatch(ctx, tenantID, deviceID, acked)
+	}
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return errors.New("DEGRADED_STORAGE: DB not initialized")
@@ -919,6 +979,23 @@ func (s *SQLiteStorage) AckScanStatusBatch(ctx context.Context, tenantID, device
 	}
 	defer tx.Rollback()
 
+	if err := s.ackScanStatusBatchInTx(ctx, tx, tenantID, deviceID, acked); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStorage) ackScanStatusBatchInTx(ctx context.Context, tx sqlQueryRunner, tenantID, deviceID string, acked []interfaces.ScanStatusAckTarget) error {
+	return s.ackScanStatusBatchFastOn(ctx, tx, tenantID, deviceID, acked, nil, nil)
+}
+
+func (s *SQLiteStorage) ackScanStatusBatchFastOn(ctx context.Context, tx sqlQueryRunner, tenantID, deviceID string, acked []interfaces.ScanStatusAckTarget, loadStmt, ackStmt *sql.Stmt) error {
+	if len(acked) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(deviceID) == "" {
+		return fmt.Errorf("tenant_id and device_id are required for ACK batch")
+	}
 	for _, target := range acked {
 		sid := strings.TrimSpace(target.StatusID)
 		if sid == "" {
@@ -926,7 +1003,7 @@ func (s *SQLiteStorage) AckScanStatusBatch(ctx context.Context, tenantID, device
 		}
 
 		// Strict isolation: never ACK unknown IDs, cross-tenant/device rows, or mutated payloads.
-		state, found, qErr := loadScanStatusTransportStateTx(ctx, tx, sid, tenantID, deviceID)
+		state, found, qErr := loadScanStatusTransportStateWithStmt(ctx, tx, sid, tenantID, deviceID, loadStmt)
 		if qErr != nil {
 			return qErr
 		}
@@ -938,15 +1015,21 @@ func (s *SQLiteStorage) AckScanStatusBatch(ctx context.Context, tenantID, device
 			continue
 		}
 
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE detection_scan_status
-			SET status_acked = 1,
-			    status_acked_at = COALESCE(status_acked_at, CURRENT_TIMESTAMP),
-			    transport_state = 'ACKED',
-			    next_transport_attempt_at = NULL,
-			    last_transport_error = ''
-			WHERE status_id = ? AND tenant_id = ? AND device_id = ? AND status_acked = 0
-		`, sid, tenantID, deviceID); err != nil {
+		var err error
+		if ackStmt != nil {
+			_, err = ackStmt.ExecContext(ctx, sid, tenantID, deviceID)
+		} else {
+			_, err = tx.ExecContext(ctx, `
+				UPDATE detection_scan_status
+				SET status_acked = 1,
+				    status_acked_at = COALESCE(status_acked_at, CURRENT_TIMESTAMP),
+				    transport_state = 'ACKED',
+				    next_transport_attempt_at = NULL,
+				    last_transport_error = ''
+				WHERE status_id = ? AND tenant_id = ? AND device_id = ? AND status_acked = 0
+			`, sid, tenantID, deviceID)
+		}
+		if err != nil {
 			return fmt.Errorf("mark scan status ACKed (%s): %w", sid, err)
 		}
 	}
@@ -956,7 +1039,7 @@ func (s *SQLiteStorage) AckScanStatusBatch(ctx context.Context, tenantID, device
 			return fmt.Errorf("injected scan status ACK fault: %w", err)
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // MarkScanStatusTransportFailed persists bounded exponential retry state on transient delivery
@@ -966,31 +1049,50 @@ func (s *SQLiteStorage) MarkScanStatusTransportFailed(ctx context.Context, tenan
 	if len(targets) == 0 {
 		return nil
 	}
+	if w := s.activeWriter(); w != nil {
+		if err := w.markScanStatusTransportFailed(ctx, tenantID, targets, retryAfter, sendErr); !w.shouldFallbackOnRollback(err) {
+			return err
+		}
+	}
 
 	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.MarkScanStatusTransportFailed(ctx, tenantID, targets, retryAfter, sendErr)
+	}
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return errors.New("DEGRADED_STORAGE: DB not initialized")
 	}
 
-	errMsg := ""
-	if sendErr != nil {
-		errMsg = clampErrorString(sendErr.Error())
-	}
-
-	now := s.getClock().UTC()
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
+	if err := s.markScanStatusTransportFailedInTx(ctx, tx, s.getClock().UTC(), tenantID, targets, retryAfter, sendErr); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStorage) markScanStatusTransportFailedInTx(ctx context.Context, tx sqlQueryRunner, now time.Time, tenantID string, targets []interfaces.ScanStatusAckTarget, retryAfter int, sendErr error) error {
+	return s.markScanStatusTransportFailedFastOn(ctx, tx, now, tenantID, targets, retryAfter, sendErr, nil, nil)
+}
+
+func (s *SQLiteStorage) markScanStatusTransportFailedFastOn(ctx context.Context, tx sqlQueryRunner, now time.Time, tenantID string, targets []interfaces.ScanStatusAckTarget, retryAfter int, sendErr error, loadStmt, failStmt *sql.Stmt) error {
+	errMsg := ""
+	if sendErr != nil {
+		errMsg = clampErrorString(sendErr.Error())
+	}
+
 	for _, target := range targets {
 		sid := strings.TrimSpace(target.StatusID)
 		if sid == "" {
 			continue
 		}
-		state, found, qErr := loadScanStatusTransportStateTx(ctx, tx, sid, tenantID, "")
+		state, found, qErr := loadScanStatusTransportStateWithStmt(ctx, tx, sid, tenantID, "", loadStmt)
 		if qErr != nil {
 			return qErr
 		}
@@ -1041,19 +1143,24 @@ func (s *SQLiteStorage) MarkScanStatusTransportFailed(ctx context.Context, tenan
 		}
 		nextAt := now.Add(time.Duration(backoff)*time.Second + jitter).UTC().Format("2006-01-02 15:04:05")
 
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE detection_scan_status
-			SET transport_attempt_count = ?,
-			    next_transport_attempt_at = ?,
-			    transport_state = 'RETRY_WAIT',
-			    last_transport_error = ?
-			WHERE status_id = ? AND tenant_id = ? AND status_acked = 0
-		`, attemptCount, nextAt, errMsg, sid, tenantID); err != nil {
+		var err error
+		if failStmt != nil {
+			_, err = failStmt.ExecContext(ctx, attemptCount, nextAt, errMsg, sid, tenantID)
+		} else {
+			_, err = tx.ExecContext(ctx, `
+				UPDATE detection_scan_status
+				SET transport_attempt_count = ?,
+				    next_transport_attempt_at = ?,
+				    transport_state = 'RETRY_WAIT',
+				    last_transport_error = ?
+				WHERE status_id = ? AND tenant_id = ? AND status_acked = 0
+			`, attemptCount, nextAt, errMsg, sid, tenantID)
+		}
+		if err != nil {
 			return err
 		}
 	}
-
-	return tx.Commit()
+	return nil
 }
 
 // MarkScanStatusTransportConflict records a permanent central conflict on status_id only when
@@ -1064,8 +1171,17 @@ func (s *SQLiteStorage) MarkScanStatusTransportConflict(ctx context.Context, ten
 		return nil
 	}
 	reason = clampErrorString(reason)
+	if w := s.activeWriter(); w != nil {
+		if err := w.markScanStatusTransportConflict(ctx, tenantID, statusID, payloadSHA256, reason); !w.shouldFallbackOnRollback(err) {
+			return err
+		}
+	}
 
 	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.MarkScanStatusTransportConflict(ctx, tenantID, statusID, payloadSHA256, reason)
+	}
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return errors.New("DEGRADED_STORAGE: DB not initialized")
@@ -1077,6 +1193,14 @@ func (s *SQLiteStorage) MarkScanStatusTransportConflict(ctx context.Context, ten
 	}
 	defer tx.Rollback()
 
+	if err := s.markScanStatusTransportConflictInTx(ctx, tx, tenantID, statusID, payloadSHA256, reason); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStorage) markScanStatusTransportConflictInTx(ctx context.Context, tx sqlQueryRunner, tenantID, statusID, payloadSHA256, reason string) error {
+	reason = clampErrorString(reason)
 	state, found, qErr := loadScanStatusTransportStateTx(ctx, tx, statusID, tenantID, "")
 	if qErr != nil {
 		return qErr
@@ -1100,7 +1224,7 @@ func (s *SQLiteStorage) MarkScanStatusTransportConflict(ctx context.Context, ten
 	`, reason, reason, statusID, tenantID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 // MarkScanStatusTransportPermanentFailure moves an un-transportable local status row (such as
@@ -1116,8 +1240,17 @@ func (s *SQLiteStorage) MarkScanStatusTransportPermanentFailure(ctx context.Cont
 		return fmt.Errorf("invalid permanent failure transport_state %q", terminalState)
 	}
 	reason = clampErrorString(terminalState + ": " + reason)
+	if w := s.activeWriter(); w != nil {
+		if err := w.markScanStatusTransportPermanentFailure(ctx, tenantID, statusID, payloadSHA256, terminalState, reason); !w.shouldFallbackOnRollback(err) {
+			return err
+		}
+	}
 
 	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.MarkScanStatusTransportPermanentFailure(ctx, tenantID, statusID, payloadSHA256, terminalState, reason)
+	}
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return errors.New("DEGRADED_STORAGE: DB not initialized")
@@ -1129,6 +1262,13 @@ func (s *SQLiteStorage) MarkScanStatusTransportPermanentFailure(ctx context.Cont
 	}
 	defer tx.Rollback()
 
+	if err := s.markScanStatusTransportPermanentFailureInTx(ctx, tx, tenantID, statusID, payloadSHA256, terminalState, reason); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStorage) markScanStatusTransportPermanentFailureInTx(ctx context.Context, tx sqlQueryRunner, tenantID, statusID, payloadSHA256, terminalState, reason string) error {
 	state, found, qErr := loadScanStatusTransportStateTx(ctx, tx, statusID, tenantID, "")
 	if qErr != nil {
 		return qErr
@@ -1149,7 +1289,7 @@ func (s *SQLiteStorage) MarkScanStatusTransportPermanentFailure(ctx context.Cont
 	`, terminalState, reason, statusID, tenantID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 // InspectScanStatusTransportLifecycle exposes read-only counts across every transport state plus
@@ -1258,12 +1398,29 @@ func (s *SQLiteStorage) RecoverScanStatusesForRetry(ctx context.Context, tenantI
 		}
 	}
 
+	if w := s.activeWriter(); w != nil {
+		n, err := w.recoverScanStatusesForRetry(ctx, tenantID, targetStates, statusIDs)
+		if !w.shouldFallbackOnRollback(err) {
+			return n, err
+		}
+	}
+
 	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.RecoverScanStatusesForRetry(ctx, tenantID, targetStates, statusIDs)
+	}
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return 0, errors.New("DEGRADED_STORAGE: DB not initialized")
 	}
 
+	return recoverScanStatusesForRetryOn(ctx, s.db, tenantID, targetStates, statusIDs)
+}
+
+func recoverScanStatusesForRetryOn(ctx context.Context, execer interface {
+	ExecContext(context.Context, string, ...interface{}) (sql.Result, error)
+}, tenantID string, targetStates, statusIDs []string) (int64, error) {
 	statePlaceholders := make([]string, len(targetStates))
 	args := []interface{}{tenantID}
 	for i, ts := range targetStates {
@@ -1291,7 +1448,7 @@ func (s *SQLiteStorage) RecoverScanStatusesForRetry(ctx context.Context, tenantI
 		query += fmt.Sprintf(` AND status_id IN (%s)`, strings.Join(idPlaceholders, ","))
 	}
 
-	res, err := s.db.ExecContext(ctx, query, args...)
+	res, err := execer.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, fmt.Errorf("recover scan statuses for retry: %w", err)
 	}
@@ -1302,4 +1459,33 @@ func (s *SQLiteStorage) RecoverScanStatusesForRetry(ctx context.Context, tenantI
 	log.Printf("[ScanStatus Recovery] tenant=%s target_states=%v status_ids=%v recovered_rows=%d",
 		tenantID, targetStates, statusIDs, affected)
 	return affected, nil
+}
+
+// CompactAckedCleanScanStatuses deletes strictly acknowledged, clean (COMPLETE_NO_FINDINGS)
+// scan-status rows beyond keepRecent most-recent rows. It NEVER deletes unACKed, PENDING,
+// RETRY_WAIT, CONFLICT, FAILED, PARTIAL, or COMPLETE_WITH_FINDINGS rows, and is a no-op
+// unless keepRecent > 0 and maxDelete > 0.
+func (s *SQLiteStorage) CompactAckedCleanScanStatuses(ctx context.Context, keepRecent, maxDelete int) (int64, error) {
+	if keepRecent <= 0 || maxDelete <= 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, errors.New("sqlite db is nil")
+	}
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM detection_scan_status
+		WHERE status_id IN (
+			SELECT status_id FROM detection_scan_status
+			WHERE status_acked = 1
+			  AND transport_state = 'ACKED'
+			  AND scan_status = 'COMPLETE_NO_FINDINGS'
+			ORDER BY created_at DESC, status_id DESC
+			LIMIT ? OFFSET ?
+		)`, maxDelete, keepRecent)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

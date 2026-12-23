@@ -617,6 +617,11 @@ func (s *SQLiteStorage) RecordExternalLossBatch(ctx context.Context, batch []int
 	if len(batch) == 0 {
 		return nil
 	}
+	if w := s.activeWriter(); w != nil {
+		if err := w.recordExternalLossBatch(ctx, batch, nil); !w.shouldFallbackOnRollback(err) {
+			return err
+		}
+	}
 
 	var pendingSignals []health.Signal
 	defer func() {
@@ -626,11 +631,15 @@ func (s *SQLiteStorage) RecordExternalLossBatch(ctx context.Context, batch []int
 	}()
 
 	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.RecordExternalLossBatch(ctx, batch)
+	}
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return errors.New("DEGRADED_STORAGE: DB not initialized")
 	}
-	attrDegraded, devLost, _, err := s.recordExternalLossBatchWithReceiptLocked(ctx, batch, nil)
+	attrDegraded, devLost, _, err := s.recordExternalLossBatchWithReceiptOn(ctx, s.db, batch, nil)
 	if err == nil && attrDegraded {
 		pendingSignals = append(pendingSignals, makeAttributionDegradedSignal("external_loss_batch", devLost))
 	}
@@ -639,6 +648,13 @@ func (s *SQLiteStorage) RecordExternalLossBatch(ctx context.Context, batch []int
 
 // RecordSidecarLossBatch persists an immutable sidecar batch atomically alongside its idempotent receipt row.
 func (s *SQLiteStorage) RecordSidecarLossBatch(ctx context.Context, batch unrecordedQueueLossSidecar) (bool, error) {
+	if w := s.activeWriter(); w != nil {
+		ap, err := w.recordSidecarLossBatch(ctx, batch)
+		if !w.shouldFallbackOnRollback(err) {
+			return ap, err
+		}
+	}
+
 	var pendingSignals []health.Signal
 	defer func() {
 		if s.healthTracker != nil && len(pendingSignals) > 0 {
@@ -647,11 +663,15 @@ func (s *SQLiteStorage) RecordSidecarLossBatch(ctx context.Context, batch unreco
 	}()
 
 	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.RecordSidecarLossBatch(ctx, batch)
+	}
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return false, errors.New("DEGRADED_STORAGE: DB not initialized")
 	}
-	attrDegraded, devLost, alreadyApplied, err := s.recordExternalLossBatchWithReceiptLocked(ctx, batch.Buckets, &batch)
+	attrDegraded, devLost, alreadyApplied, err := s.recordExternalLossBatchWithReceiptOn(ctx, s.db, batch.Buckets, &batch)
 	if err == nil && !alreadyApplied && attrDegraded {
 		pendingSignals = append(pendingSignals, makeAttributionDegradedSignal("external_loss_sidecar", devLost))
 	}
@@ -680,6 +700,12 @@ func (s *SQLiteStorage) LatestSidecarCursor(ctx context.Context) (string, int64,
 
 // RecordSidecarCorruption durably increments sidecar_corrupt_total and marks attribution_degraded = 1.
 func (s *SQLiteStorage) RecordSidecarCorruption(ctx context.Context, detail string) error {
+	if w := s.activeWriter(); w != nil {
+		if err := w.recordSidecarCorruption(ctx, detail); !w.shouldFallbackOnRollback(err) {
+			return err
+		}
+	}
+
 	var pendingSignals []health.Signal
 	defer func() {
 		if s.healthTracker != nil && len(pendingSignals) > 0 {
@@ -688,24 +714,35 @@ func (s *SQLiteStorage) RecordSidecarCorruption(ctx context.Context, detail stri
 	}()
 
 	s.mu.Lock()
+	if s.activeWriter() != nil {
+		s.mu.Unlock()
+		return s.RecordSidecarCorruption(ctx, detail)
+	}
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return errors.New("DEGRADED_STORAGE: DB not initialized")
 	}
-	if _, err := s.db.ExecContext(ctx, `
-		UPDATE agent_state
-		SET sidecar_corrupt_total = sidecar_corrupt_total + 1,
-		    attribution_degraded = 1
-		WHERE id = 1
-	`); err != nil {
+	if err := recordSidecarCorruptionOn(ctx, s.db); err != nil {
 		return err
 	}
 	pendingSignals = append(pendingSignals, makeAttributionDegradedSignal("corrupt_sidecar:"+clampRunes(detail, 64), false))
 	return nil
 }
 
+func recordSidecarCorruptionOn(ctx context.Context, q interface {
+	ExecContext(context.Context, string, ...interface{}) (sql.Result, error)
+}) error {
+	_, err := q.ExecContext(ctx, `
+		UPDATE agent_state
+		SET sidecar_corrupt_total = sidecar_corrupt_total + 1,
+		    attribution_degraded = 1
+		WHERE id = 1
+	`)
+	return err
+}
+
 func (s *SQLiteStorage) recordExternalLossBatchLocked(ctx context.Context, batch []interfaces.ExternalLossRecord) (bool, error) {
-	attrDegraded, _, _, err := s.recordExternalLossBatchWithReceiptLocked(ctx, batch, nil)
+	attrDegraded, _, _, err := s.recordExternalLossBatchWithReceiptOn(ctx, s.db, batch, nil)
 	return attrDegraded, err
 }
 
@@ -714,19 +751,57 @@ func (s *SQLiteStorage) recordExternalLossBatchWithReceiptLocked(
 	batch []interfaces.ExternalLossRecord,
 	receipt *unrecordedQueueLossSidecar,
 ) (attrDegraded bool, devLost bool, alreadyApplied bool, err error) {
+	return s.recordExternalLossBatchWithReceiptOn(ctx, s.db, batch, receipt)
+}
+
+func (s *SQLiteStorage) recordExternalLossBatchWithReceiptOn(
+	ctx context.Context,
+	runner sqlRunner,
+	batch []interfaces.ExternalLossRecord,
+	receipt *unrecordedQueueLossSidecar,
+) (attrDegraded bool, devLost bool, alreadyApplied bool, err error) {
 	if len(batch) == 0 && receipt == nil {
 		return false, false, false, nil
 	}
 
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	tx, err := runner.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 	if err != nil {
 		return false, false, false, err
 	}
 	defer tx.Rollback()
 
+	var emptyCommit bool
+	attrDegraded, devLost, alreadyApplied, emptyCommit, err = s.recordExternalLossBatchInTx(ctx, tx, batch, receipt)
+	if err != nil {
+		return false, false, false, err
+	}
+	if emptyCommit && receipt == nil {
+		return false, false, false, nil
+	}
+	if s.testFaultInjectSidecarCommit != nil && !emptyCommit {
+		if err := s.testFaultInjectSidecarCommit(); err != nil {
+			return false, false, false, fmt.Errorf("injected sidecar commit fault: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, false, false, err
+	}
+	return attrDegraded, devLost, alreadyApplied, nil
+}
+
+func (s *SQLiteStorage) recordExternalLossBatchInTx(
+	ctx context.Context,
+	tx sqlQueryRunner,
+	batch []interfaces.ExternalLossRecord,
+	receipt *unrecordedQueueLossSidecar,
+) (attrDegraded bool, devLost bool, alreadyApplied bool, noop bool, err error) {
+	if len(batch) == 0 && receipt == nil {
+		return false, false, false, true, nil
+	}
+
 	if receipt != nil {
 		if receipt.SidecarGenerationID == "" || receipt.BatchSeq <= 0 || receipt.BatchID == "" || receipt.PayloadSHA256 == "" {
-			return false, false, false, fmt.Errorf("%w: incomplete sidecar receipt metadata", errSidecarCorrupt)
+			return false, false, false, false, fmt.Errorf("%w: incomplete sidecar receipt metadata", errSidecarCorrupt)
 		}
 		var curGen, prevGen, curBatchID, curHash string
 		var curSeq int64
@@ -741,7 +816,7 @@ func (s *SQLiteStorage) recordExternalLossBatchWithReceiptLocked(
 		if errors.Is(stateErr, sql.ErrNoRows) {
 			hasRow = false
 		} else if stateErr != nil {
-			return false, false, false, stateErr
+			return false, false, false, false, stateErr
 		}
 
 		nextPrevGen := prevGen
@@ -750,14 +825,14 @@ func (s *SQLiteStorage) recordExternalLossBatchWithReceiptLocked(
 				if receipt.BatchSeq == curSeq &&
 					receipt.BatchID == curBatchID &&
 					receipt.PayloadSHA256 == curHash {
-					return false, false, true, nil
+					return false, false, true, true, nil
 				}
 				if receipt.BatchSeq <= curSeq {
-					return false, false, false, fmt.Errorf("%w: got gen=%s seq=%d batch_id=%s, already at seq=%d batch_id=%s",
+					return false, false, false, false, fmt.Errorf("%w: got gen=%s seq=%d batch_id=%s, already at seq=%d batch_id=%s",
 						errSidecarSequenceConflict, receipt.SidecarGenerationID, receipt.BatchSeq, receipt.BatchID, curSeq, curBatchID)
 				}
 			} else if prevGen != "" && receipt.SidecarGenerationID == prevGen {
-				return false, false, false, fmt.Errorf("%w: generation %s retired by active generation %s",
+				return false, false, false, false, fmt.Errorf("%w: generation %s retired by active generation %s",
 					errSidecarRetiredGeneration, receipt.SidecarGenerationID, curGen)
 			} else {
 				nextPrevGen = curGen
@@ -771,7 +846,7 @@ func (s *SQLiteStorage) recordExternalLossBatchWithReceiptLocked(
 					last_applied_batch_seq, last_applied_batch_id, last_applied_payload_sha256, updated_at
 				) VALUES (1, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 			`, receipt.SidecarGenerationID, nextPrevGen, receipt.BatchSeq, receipt.BatchID, receipt.PayloadSHA256); err != nil {
-				return false, false, false, err
+				return false, false, false, false, err
 			}
 		} else {
 			if _, err := tx.ExecContext(ctx, `
@@ -784,7 +859,7 @@ func (s *SQLiteStorage) recordExternalLossBatchWithReceiptLocked(
 				    updated_at = CURRENT_TIMESTAMP
 				WHERE id = 1
 			`, receipt.SidecarGenerationID, nextPrevGen, receipt.BatchSeq, receipt.BatchID, receipt.PayloadSHA256); err != nil {
-				return false, false, false, err
+				return false, false, false, false, err
 			}
 		}
 	}
@@ -853,17 +928,12 @@ func (s *SQLiteStorage) recordExternalLossBatchWithReceiptLocked(
 
 	totalBatchEvents := droppedTotal + rejectedTotal + extDropTotal + throttleTotal + satOverflowTotal
 	if totalBatchEvents == 0 {
-		if receipt != nil {
-			if err := tx.Commit(); err != nil {
-				return false, false, false, err
-			}
-		}
-		return false, false, false, nil
+		return false, false, false, true, nil
 	}
 
 	_, attrDegraded, devLost, err = recordLossGroupsTx(ctx, tx, groups)
 	if err != nil {
-		return false, false, false, err
+		return false, false, false, false, err
 	}
 
 	if evidenceLossDelta > 0 {
@@ -882,7 +952,7 @@ func (s *SQLiteStorage) recordExternalLossBatchWithReceiptLocked(
 			WHERE id = 1
 		`, droppedTotal, droppedDebug, droppedInfo, droppedWarning,
 			rejectedTotal, extDropTotal, throttleTotal, satOverflowTotal, evidenceLossDelta); err != nil {
-			return false, false, false, err
+			return false, false, false, false, err
 		}
 	} else {
 		if _, err := tx.ExecContext(ctx, `
@@ -898,20 +968,11 @@ func (s *SQLiteStorage) recordExternalLossBatchWithReceiptLocked(
 			WHERE id = 1
 		`, droppedTotal, droppedDebug, droppedInfo, droppedWarning,
 			rejectedTotal, extDropTotal, throttleTotal, satOverflowTotal); err != nil {
-			return false, false, false, err
+			return false, false, false, false, err
 		}
 	}
 
-	if s.testFaultInjectSidecarCommit != nil {
-		if err := s.testFaultInjectSidecarCommit(); err != nil {
-			return false, false, false, fmt.Errorf("injected sidecar commit fault: %w", err)
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return false, false, false, err
-	}
-	return attrDegraded, devLost, false, nil
+	return attrDegraded, devLost, false, false, nil
 }
 
 func (s *SQLiteStorage) reconcilePendingQueueLossSidecarLocked(ctx context.Context) error {

@@ -35,15 +35,34 @@ const (
 	storageQuotaBytes = int64(50 * 1024 * 1024)
 )
 
+func resolveGroupWriterEnabled(cfg *config.Config, cliFlagSet, cliFlagVal bool) bool {
+	enabled := false
+	if cfg != nil {
+		enabled = cfg.SQLiteGroupWriterEnabled
+	}
+	if cliFlagSet {
+		enabled = cliFlagVal
+	}
+	return enabled
+}
+
 func main() {
 	configPath := flag.String("config", "agent.json", "path to config file")
 	identityPath := flag.String("identity", "identity.json", "path to identity file")
 	rulesDirFlag := flag.String("rules-dir", "", "path to dynamic YARA-X rules directory containing manifest.json")
+	sqliteGroupWriterFlag := flag.Bool("sqlite-group-writer", false, "enable opt-in Strategy C SQLiteGroupWriter batching (disabled by default)")
 	measureReport := flag.String("measure-report", "", "path to machine-readable measurement report JSON (empty disables report writing)")
 	measureProfile := flag.String("measure-profile", "", "description of hardware or workload profile for report manifest")
 	measureDuration := flag.Duration("measure-duration", 0, "run bounded resource measurement for duration, then exit (0 disables measurement mode)")
 	measureInterval := flag.Duration("measure-interval", 2*time.Second, "sampling interval for measurement mode")
 	flag.Parse()
+
+	sqliteGroupWriterFlagSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "sqlite-group-writer" {
+			sqliteGroupWriterFlagSet = true
+		}
+	})
 
 	log.Println("Starting Endpoint Agent Alpha...")
 
@@ -71,10 +90,18 @@ func main() {
 	// 2. Storage Initialization & Authoritative Device Identity
 	// SQLite is the single authoritative source of truth for device identity.
 	// If a legacy identity file is present, db.Init migrates it into SQLite and removes it.
+	groupWriterEnabled := resolveGroupWriterEnabled(cfg, sqliteGroupWriterFlagSet, *sqliteGroupWriterFlag)
+	gwCfg := storage.DefaultGroupWriterConfig()
+	gwCfg.Enabled = groupWriterEnabled
+
 	db := storage.NewSQLiteStorage(agentDBPath, *identityPath, storageQuotaBytes)
+	if err := db.SetGroupWriterConfig(gwCfg); err != nil {
+		log.Fatalf("Invalid SQLite group writer configuration: %v", err)
+	}
 	if err := db.Init(context.Background()); err != nil {
 		log.Fatalf("Failed to initialize storage: %v", err)
 	}
+	log.Printf("SQLite storage writer mode: %s", db.WriterMode())
 
 	deviceID := db.GetDeviceID()
 	if deviceID == "" {
@@ -169,6 +196,21 @@ func main() {
 				}
 			}
 		},
+		OnCommittedBatch: func(ctx context.Context, committed []*events.CanonicalEvent) {
+			results := detEngine.EvaluateBatch(ctx, committed)
+			for i, res := range results {
+				if res != nil && res.IsFailed() && i < len(committed) && committed[i] != nil {
+					log.Printf("[Detection Warning] Detection evaluation reported FAILED status for committed event %s (errors: %v)", committed[i].EventID, res.Errors)
+				}
+			}
+			fwd.Wakeup()
+			prev := committedTriggerCounter.Add(uint64(len(committed))) - uint64(len(committed))
+			if prev/governor.DefaultIngestionBatchTriggerInterval != (prev+uint64(len(committed)))/governor.DefaultIngestionBatchTriggerInterval {
+				if fn := supervisorTrigger.Load(); fn != nil && *fn != nil {
+					(*fn)("ingestion_batch", false)
+				}
+			}
+		},
 	})
 
 	// Phase 4.3.4: Resource governance with synchronous startup baseline and Design 3
@@ -176,6 +218,8 @@ func main() {
 	// pending an authoritative owner-approved persistence budget policy; CPU, memory, and
 	// queue dimensions evaluate independently.
 	adaptationMgr := governor.NewAdaptationManager()
+	healthCh := make(chan *health.Signal, 100)
+	healthMgr := health.NewManager(deviceID, cfg.TenantID, cfg.SiteID, healthCh)
 	var coordinator *governor.Coordinator
 	var reporter *resourcereport.Reporter
 	var measureJoin func() error = func() error { return nil }
@@ -207,6 +251,7 @@ func main() {
 			if coordErr != nil {
 				log.Printf("Resource coordinator unavailable: %v", coordErr)
 			} else {
+				coordinator.SetHealthNotifier(healthMgr)
 				// Initial startup baseline invocation to prime CPU provider continuity
 				// and sample initial runtime state. This executes synchronously on demand
 				// without background tickers, goroutines, or recurring scheduling.
@@ -351,8 +396,6 @@ func main() {
 	}
 
 	// 7. Health Manager (from previous phase) & Storage Pressure Signal Wiring
-	healthCh := make(chan *health.Signal, 100)
-	healthMgr := health.NewManager(deviceID, cfg.TenantID, cfg.SiteID, healthCh)
 	db.SetHealthNotifier(healthMgr)
 	go func() {
 		if err := healthMgr.Start(ctx); err != nil {
@@ -408,7 +451,7 @@ func main() {
 		PreStorageCloseFlush: func(flushCtx context.Context) error {
 			c, cancelFlush := context.WithTimeout(flushCtx, 5*time.Second)
 			defer cancelFlush()
-			return queueLossBridge.CloseAndFlush(c)
+			return db.PreStorageCloseFlush(c, queueLossBridge)
 		},
 		Storage:              db,
 		RawDB:                db.GetDB(),

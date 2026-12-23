@@ -538,7 +538,7 @@ func parseRelatedFindingsSafe(raw string) ([]string, bool) {
 	return parsed, false
 }
 
-func readActiveDeviceIDTx(ctx context.Context, tx *sql.Tx) (string, error) {
+func readActiveDeviceIDTx(ctx context.Context, tx sqlQueryRunner) (string, error) {
 	var activeDeviceID string
 	err := tx.QueryRowContext(ctx, `SELECT COALESCE(device_id, '') FROM agent_state WHERE id = 1`).Scan(&activeDeviceID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -549,7 +549,7 @@ func readActiveDeviceIDTx(ctx context.Context, tx *sql.Tx) (string, error) {
 
 func upsertOverflowBucketTx(
 	ctx context.Context,
-	tx *sql.Tx,
+	tx sqlQueryRunner,
 	activeDeviceID string,
 	rawDeviceID string,
 	lossKind string,
@@ -652,7 +652,7 @@ func upsertOverflowBucketTx(
 
 // foldPreviousActiveOverflowToGlobalTx moves any ACTIVE_DEVICE overflow rows whose persisted device_id
 // does not match activeDeviceID into __GLOBAL_DEVICE_OVERFLOW__ transactionally without discarding counts.
-func foldPreviousActiveOverflowToGlobalTx(ctx context.Context, tx *sql.Tx, activeDeviceID string) error {
+func foldPreviousActiveOverflowToGlobalTx(ctx context.Context, tx sqlQueryRunner, activeDeviceID string) error {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT device_id, loss_kind, severity, event_count, distinct_streams_folded,
 		       related_finding_ids, finding_ids_truncated, first_occurred_at
@@ -706,7 +706,7 @@ func foldPreviousActiveOverflowToGlobalTx(ctx context.Context, tx *sql.Tx, activ
 	return nil
 }
 
-func recordLossGroupsTx(ctx context.Context, tx *sql.Tx, groups []lossGroup) (saturatedNow bool, attributionDegraded bool, deviceLost bool, err error) {
+func recordLossGroupsTx(ctx context.Context, tx sqlQueryRunner, groups []lossGroup) (saturatedNow bool, attributionDegraded bool, deviceLost bool, err error) {
 	if len(groups) == 0 {
 		return false, false, false, nil
 	}
@@ -861,7 +861,7 @@ func recordLossGroupsTx(ctx context.Context, tx *sql.Tx, groups []lossGroup) (sa
 //  3. If telemetry_loss_attribution_rollups itself exceeds 256 unique streams, folds the oldest stream into
 //     the 98-row telemetry_loss_unattributed_overflow table (ACTIVE_DEVICE or __GLOBAL_DEVICE_OVERFLOW__)
 //     and marks agent_state.attribution_degraded = 1 explicitly.
-func compactLossLedgerOnePairTx(ctx context.Context, tx *sql.Tx, activeDeviceID string) (bool, bool, error) {
+func compactLossLedgerOnePairTx(ctx context.Context, tx sqlQueryRunner, activeDeviceID string) (bool, bool, error) {
 	type foldRow struct {
 		rangeID   int64
 		deviceID  string
@@ -981,7 +981,7 @@ func compactLossLedgerOnePairTx(ctx context.Context, tx *sql.Tx, activeDeviceID 
 
 func upsertAttributionRollupTx(
 	ctx context.Context,
-	tx *sql.Tx,
+	tx sqlQueryRunner,
 	deviceID, tenantID, source, lossKind, severity string,
 	seqStart, seqEnd, cnt int64,
 	lastEvID, reason, findJSON string,
@@ -1049,7 +1049,7 @@ func upsertAttributionRollupTx(
 	return updErr
 }
 
-func foldOldestAttributionToOverflowTx(ctx context.Context, tx *sql.Tx, activeDeviceID string) (bool, error) {
+func foldOldestAttributionToOverflowTx(ctx context.Context, tx sqlQueryRunner, activeDeviceID string) (bool, error) {
 	var deviceID, tenantID, source, lossKind, severity, findJSON, firstAt string
 	var cnt int64
 	var findTrunc int
@@ -1080,7 +1080,7 @@ func foldOldestAttributionToOverflowTx(ctx context.Context, tx *sql.Tx, activeDe
 	return devLost, nil
 }
 
-func compactEvidenceRefsTx(ctx context.Context, tx *sql.Tx) (bool, error) {
+func compactEvidenceRefsTx(ctx context.Context, tx sqlQueryRunner) (bool, error) {
 	var totalTerminal int
 	err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM finding_evidence_refs
@@ -1140,7 +1140,11 @@ func nonNilSlice(in []string) []string {
 }
 
 func (s *SQLiteStorage) recordRejectedBeforeCommitLocked(ctx context.Context, tenantID, source, severity, eventID, reason string) (bool, bool, error) {
-	if s.db == nil {
+	return s.recordRejectedBeforeCommitOn(ctx, s.db, tenantID, source, severity, eventID, reason)
+}
+
+func (s *SQLiteStorage) recordRejectedBeforeCommitOn(ctx context.Context, runner sqlRunner, tenantID, source, severity, eventID, reason string) (bool, bool, error) {
+	if runner == nil {
 		return false, false, errors.New("DEGRADED_STORAGE: DB not initialized")
 	}
 
@@ -1150,7 +1154,7 @@ func (s *SQLiteStorage) recordRejectedBeforeCommitLocked(ctx context.Context, te
 	storedTenant := clampRunes(tenantID, maxLossTenantIDRunes)
 	storedSource := clampRunes(source, maxLossSourceRunes)
 
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	tx, err := runner.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 	if err != nil {
 		return false, false, err
 	}
@@ -1240,7 +1244,7 @@ func (s *SQLiteStorage) recordRejectedBeforeCommitLocked(ctx context.Context, te
 	return attrDegraded, devLost, nil
 }
 
-func (s *SQLiteStorage) indexFindingEvidenceTx(ctx context.Context, tx *sql.Tx, findingID, tenantID, findingSeverity string, evidenceIDs []string) (bool, error) {
+func (s *SQLiteStorage) indexFindingEvidenceTx(ctx context.Context, tx sqlQueryRunner, findingID, tenantID, findingSeverity string, evidenceIDs []string) (bool, error) {
 	if len(evidenceIDs) == 0 {
 		return false, nil
 	}
@@ -1563,12 +1567,18 @@ func (s *SQLiteStorage) InspectFindingEvidenceForTenant(ctx context.Context, ten
 }
 
 func (s *SQLiteStorage) safeRecordRejectedLossLocked(ctx context.Context, tenantID, source, severity, eventID, reason string) (int64, bool, bool, error) {
-	attrDegraded, devLost, recErr := s.recordRejectedBeforeCommitLocked(ctx, tenantID, source, severity, eventID, reason)
+	return s.safeRecordRejectedLossOn(ctx, s.db, tenantID, source, severity, eventID, reason)
+}
+
+func (s *SQLiteStorage) safeRecordRejectedLossOn(ctx context.Context, runner sqlRunner, tenantID, source, severity, eventID, reason string) (int64, bool, bool, error) {
+	attrDegraded, devLost, recErr := s.recordRejectedBeforeCommitOn(ctx, runner, tenantID, source, severity, eventID, reason)
 	if recErr != nil {
 		log.Printf("ERROR: [SQLiteStorage] Failed to persist rejected write accounting for %s: %v", eventID, recErr)
 	}
 	var rejTotal int64
-	_ = s.db.QueryRowContext(ctx, `SELECT rejected_before_commit_total FROM agent_state WHERE id = 1`).Scan(&rejTotal)
+	if runner != nil {
+		_ = runner.QueryRowContext(ctx, `SELECT rejected_before_commit_total FROM agent_state WHERE id = 1`).Scan(&rejTotal)
+	}
 	return rejTotal, attrDegraded, devLost, recErr
 }
 

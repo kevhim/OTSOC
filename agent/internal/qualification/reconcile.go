@@ -8,29 +8,30 @@ import (
 
 // SQLiteStateCounters captures durable agent_state loss and retention-adjacent counters prior to DB close.
 type SQLiteStateCounters struct {
-	DeviceID                     string `json:"device_id"`
-	StreamGenerationID           string `json:"stream_generation_id"`
-	NextSeqNo                    int64  `json:"next_seq_no"`
-	DroppedTotal                 int64  `json:"dropped_total"`
-	DroppedDebug                 int64  `json:"dropped_debug"`
-	DroppedInfo                  int64  `json:"dropped_info"`
-	DroppedWarning               int64  `json:"dropped_warning"`
-	RejectedBeforeCommitTotal    int64  `json:"rejected_before_commit_total"`
-	ExternalQueueDroppedTotal    int64  `json:"external_queue_dropped_total"`
-	CollectorThrottledTotal      int64  `json:"collector_throttled_total"`
-	SaturatedOverflowTotal       int64  `json:"saturated_overflow_total"`
-	CriticalEmergencyWritesTotal int64  `json:"critical_emergency_writes_total"`
-	EvidenceLossTotal            int64  `json:"evidence_loss_total"`
-	PendingSourceEventsCount     int64  `json:"pending_source_events_count"`
-	PendingFindingsCount         int64  `json:"pending_findings_count"`
-	DLQEventsCount               int64  `json:"dlq_events_count"`
-	ScanStatusRowsCount          int64  `json:"scan_status_rows_count"`
-	ScanStatusAckedRowsCount     int64  `json:"scan_status_acked_rows_count"`
-	SequenceLedgerRowsCount      int64  `json:"sequence_ledger_rows_count"`
-	SequenceGapsRowsCount        int64  `json:"sequence_gaps_rows_count"`
-	WatermarkContiguousPrefixSum int64  `json:"watermark_contiguous_prefix_sum"`
-	LossRangeRowsCount           int64  `json:"loss_range_rows_count"`
-	StoragePressureState         string `json:"storage_pressure_state"`
+	DeviceID                     string  `json:"device_id"`
+	StreamGenerationID           string  `json:"stream_generation_id"`
+	NextSeqNo                    int64   `json:"next_seq_no"`
+	DroppedTotal                 int64   `json:"dropped_total"`
+	DroppedDebug                 int64   `json:"dropped_debug"`
+	DroppedInfo                  int64   `json:"dropped_info"`
+	DroppedWarning               int64   `json:"dropped_warning"`
+	RejectedBeforeCommitTotal    int64   `json:"rejected_before_commit_total"`
+	ExternalQueueDroppedTotal    int64   `json:"external_queue_dropped_total"`
+	CollectorThrottledTotal      int64   `json:"collector_throttled_total"`
+	SaturatedOverflowTotal       int64   `json:"saturated_overflow_total"`
+	CriticalEmergencyWritesTotal int64   `json:"critical_emergency_writes_total"`
+	EvidenceLossTotal            int64   `json:"evidence_loss_total"`
+	PendingSourceEventsCount     int64   `json:"pending_source_events_count"`
+	PendingFindingsCount         int64   `json:"pending_findings_count"`
+	DLQEventsCount               int64   `json:"dlq_events_count"`
+	ScanStatusRowsCount          int64   `json:"scan_status_rows_count"`
+	ScanStatusAckedRowsCount     int64   `json:"scan_status_acked_rows_count"`
+	OldestPendingStatusAgeSec    float64 `json:"oldest_pending_status_age_sec"`
+	SequenceLedgerRowsCount      int64   `json:"sequence_ledger_rows_count"`
+	SequenceGapsRowsCount        int64   `json:"sequence_gaps_rows_count"`
+	WatermarkContiguousPrefixSum int64   `json:"watermark_contiguous_prefix_sum"`
+	LossRangeRowsCount           int64   `json:"loss_range_rows_count"`
+	StoragePressureState         string  `json:"storage_pressure_state"`
 }
 
 // InspectSQLiteCounters reads authoritative SQLite persistence and loss counters before storage.Close().
@@ -65,6 +66,7 @@ func InspectSQLiteCounters(ctx context.Context, db *sql.DB) (*SQLiteStateCounter
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE state = 'PENDING' AND payload LIKE '%"category":"detection/finding"%'`).Scan(&out.PendingFindingsCount)
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dead_letter_queue`).Scan(&out.DLQEventsCount)
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN status_acked = 1 THEN 1 ELSE 0 END), 0) FROM detection_scan_status`).Scan(&out.ScanStatusRowsCount, &out.ScanStatusAckedRowsCount)
+	_ = db.QueryRowContext(ctx, `SELECT COALESCE(MAX(MAX(0.0, (julianday('now') - julianday(created_at)) * 86400.0)), 0.0) FROM detection_scan_status WHERE status_acked = 0`).Scan(&out.OldestPendingStatusAgeSec)
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM detection_sequence_states`).Scan(&out.SequenceLedgerRowsCount)
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM detection_sequence_gaps`).Scan(&out.SequenceGapsRowsCount)
 	_ = db.QueryRowContext(ctx, `SELECT COALESCE(SUM(contiguous_prefix_seq), 0) FROM detection_status_watermarks`).Scan(&out.WatermarkContiguousPrefixSum)
@@ -95,6 +97,13 @@ type EventReconciliation struct {
 	ForwarderLocalRemoveErrTotal uint64               `json:"forwarder_local_removal_errors_total"`
 	ForwarderDLQTotal            uint64               `json:"forwarder_dlq_total"`
 	ForwarderRetryTotal          uint64               `json:"forwarder_retry_total"`
+	ForwarderStatusAttemptsTotal uint64               `json:"forwarder_status_attempts_total"`
+	ForwarderStatusDBAckedTotal  uint64               `json:"forwarder_status_db_acked_total"`
+	ForwarderStatusLocalAcked    uint64               `json:"forwarder_status_local_acked_total"`
+	ForwarderStatusRetryTotal    uint64               `json:"forwarder_status_retry_total"`
+	ForwarderStatusConflictTotal uint64               `json:"forwarder_status_conflict_total"`
+	ForwarderStatusPermFailTotal uint64               `json:"forwarder_status_perm_fail_total"`
+	ForwarderStatus202NoCommit   uint64               `json:"forwarder_status_http202_uncommitted_total"`
 	MockServerUniqueAccepted     uint64               `json:"mock_server_unique_accepted"`
 	SQLiteCounters               *SQLiteStateCounters `json:"sqlite_counters,omitempty"`
 	PipelineConservationValid    bool                 `json:"pipeline_conservation_valid"`
