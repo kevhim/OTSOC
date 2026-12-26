@@ -1,7 +1,7 @@
 # 0005 - Valkey Event Bus
 
 ## Status
-Accepted
+Accepted (Amended 2026-12-25: Option A — PostgreSQL `ingestion_inbox` is authoritative for event admission/processing; Valkey Streams are an optional notification/delivery accelerator)
 
 ## Context
 The central SOC must rapidly ingest, validate, and coordinate the processing of bursts of telemetry from many edge endpoints, particularly when WAN connections are restored and queues are flushed.
