@@ -50,7 +50,7 @@ func ProcessInboxItem(ctx context.Context, pool *pgxpool.Pool, item db.InboxItem
 		genID = ev.StreamGenerationID
 	}
 
-	_, err = tx.Exec(ctx, `
+	insertTag, err := tx.Exec(ctx, `
 		INSERT INTO events (
 			schema_version, event_id, tenant_id, site_id, device_id, stream_generation_id,
 			seq_no, identity_status, occurred_at, received_at, source, category, action, severity, metadata
@@ -67,6 +67,14 @@ func ProcessInboxItem(ctx context.Context, pool *pgxpool.Pool, item db.InboxItem
 		_ = tx.Rollback(ctx)
 		_ = db.RetryInboxEvent(ctx, pool, item.TenantID, item.EventID, leaseOwner, err.Error(), 500*time.Millisecond)
 		return err
+	}
+
+	if insertTag.RowsAffected() == 1 {
+		if _, err := db.InsertPhase1AlertTx(ctx, tx, &ev); err != nil {
+			_ = tx.Rollback(ctx)
+			_ = db.RetryInboxEvent(ctx, pool, item.TenantID, item.EventID, leaseOwner, err.Error(), 500*time.Millisecond)
+			return err
+		}
 	}
 
 	tag, err := tx.Exec(ctx, `

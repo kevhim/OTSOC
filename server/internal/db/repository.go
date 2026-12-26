@@ -505,25 +505,13 @@ func (r *Repository) PersistEvent(ctx context.Context, ev *events.CanonicalEvent
 		}
 	}
 
-	alertGenerated := false
-
 	// Phase-1 Alert Adapter: deterministic synthetic-event condition
-	if ev.Severity == "CRITICAL" || ev.Severity == "FATAL" {
-		alertID := uuid.New().String()
-		_, err := tx.Exec(ctx, `
-			INSERT INTO alerts (alert_id, event_id, tenant_id, severity, description, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6)
-			ON CONFLICT (tenant_id, event_id) DO NOTHING
-		`,
-			alertID, ev.EventID, ev.TenantID, ev.Severity,
-			fmt.Sprintf("Phase-1 Alert triggered by %s event from %s", ev.Severity, ev.Source),
-			time.Now().UTC(),
-		)
-		if err != nil {
-			return false, fmt.Errorf("failed to insert phase-1 alert: %w", err)
-		}
-		alertGenerated = true
-		log.Printf("Generated Phase-1 Alert: %s", alertID)
+	alertGenerated, err := InsertPhase1AlertTx(ctx, tx, ev)
+	if err != nil {
+		return false, err
+	}
+	if alertGenerated {
+		log.Printf("Generated Phase-1 Alert for event %s", ev.EventID)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
