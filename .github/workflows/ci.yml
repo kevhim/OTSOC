@@ -91,9 +91,23 @@ jobs:
           go vet -tags=yara_x ./...
 
       - name: Apply DB Migrations
+        shell: bash
         run: |
-          for f in $(LC_ALL=C ls server/migrations/*.sql | sort); do
-            psql -v ON_ERROR_STOP=1 "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable" -f "$f"
+          set -euo pipefail
+          export LC_ALL=C
+          shopt -s nullglob
+
+          migration_files=(server/migrations/*.sql)
+
+          if ((${#migration_files[@]} == 0)); then
+            echo "No migration files found" >&2
+            exit 1
+          fi
+
+          for f in "${migration_files[@]}"; do
+            psql -v ON_ERROR_STOP=1 \
+              "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable" \
+              -f "$f"
           done
 
       - name: Go Test (Full Suite)

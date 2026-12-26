@@ -81,10 +81,10 @@ func TestGateA_LeaseHeartbeatAndRenewalFailure_LivePostgres(t *testing.T) {
 		t.Fatalf("worker-B stole renewed lease from worker-A")
 	}
 	if err := ProcessInboxItem(ctx, pool, itemA, "worker-A"); err != nil {
-		var status, claimedBy string
+		var state, leaseOwner string
 		var leaseExpiresAt, dbNow time.Time
-		_ = pool.QueryRow(ctx, `SELECT status, COALESCE(claimed_by, ''), lease_expires_at, clock_timestamp() FROM ingestion_inbox WHERE tenant_id = $1 AND event_id = $2`, ev.TenantID, ev.EventID).Scan(&status, &claimedBy, &leaseExpiresAt, &dbNow)
-		t.Fatalf("worker-A ProcessInboxItem failed: %v (row status=%q claimed_by=%q lease_expires_at=%s db_now=%s)", err, status, claimedBy, leaseExpiresAt.Format(time.RFC3339Nano), dbNow.Format(time.RFC3339Nano))
+		_ = pool.QueryRow(ctx, `SELECT state, COALESCE(lease_owner, ''), lease_expires_at, clock_timestamp() FROM ingestion_inbox WHERE tenant_id = $1 AND event_id = $2`, ev.TenantID, ev.EventID).Scan(&state, &leaseOwner, &leaseExpiresAt, &dbNow)
+		t.Fatalf("worker-A ProcessInboxItem failed: %v (row state=%q lease_owner=%q lease_expires_at=%s db_now=%s)", err, state, leaseOwner, leaseExpiresAt.Format(time.RFC3339Nano), dbNow.Format(time.RFC3339Nano))
 	}
 
 	// 2. Renewal failure: Worker A's 100ms lease expires, Worker B claims, Worker A's renew & complete fail with ErrStaleLease.
@@ -123,10 +123,10 @@ func TestGateA_LeaseHeartbeatAndRenewalFailure_LivePostgres(t *testing.T) {
 		t.Fatalf("expected ErrStaleLease on stale worker-A complete, got %v", err)
 	}
 	if err := ProcessInboxItem(ctx, pool, itemB2, "worker-B"); err != nil {
-		var status, claimedBy string
+		var state, leaseOwner string
 		var leaseExpiresAt, dbNow time.Time
-		_ = pool.QueryRow(ctx, `SELECT status, COALESCE(claimed_by, ''), lease_expires_at, clock_timestamp() FROM ingestion_inbox WHERE tenant_id = $1 AND event_id = $2`, ev2.TenantID, ev2.EventID).Scan(&status, &claimedBy, &leaseExpiresAt, &dbNow)
-		t.Fatalf("worker-B ProcessInboxItem ev2 failed: %v (row status=%q claimed_by=%q lease_expires_at=%s db_now=%s)", err, status, claimedBy, leaseExpiresAt.Format(time.RFC3339Nano), dbNow.Format(time.RFC3339Nano))
+		_ = pool.QueryRow(ctx, `SELECT state, COALESCE(lease_owner, ''), lease_expires_at, clock_timestamp() FROM ingestion_inbox WHERE tenant_id = $1 AND event_id = $2`, ev2.TenantID, ev2.EventID).Scan(&state, &leaseOwner, &leaseExpiresAt, &dbNow)
+		t.Fatalf("worker-B ProcessInboxItem ev2 failed: %v (row state=%q lease_owner=%q lease_expires_at=%s db_now=%s)", err, state, leaseOwner, leaseExpiresAt.Format(time.RFC3339Nano), dbNow.Format(time.RFC3339Nano))
 	}
 }
 
