@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"redcyberfox/pkg/events"
+	"redcyberfox/server/internal/db"
 )
 
 // Keep individual events bounded before parsing or forwarding to the queue.
@@ -18,13 +21,25 @@ type Publisher interface {
 	Publish(ctx context.Context, ev *events.CanonicalEvent) error
 }
 
+type InboxAdmitter interface {
+	AdmitInboxEvent(ctx context.Context, ev *events.CanonicalEvent) (db.AdmitOutcome, string, error)
+}
+
 type IngestHandler struct {
 	producer Publisher
+	admitter InboxAdmitter
 }
 
 func NewIngestHandler(producer Publisher) *IngestHandler {
 	return &IngestHandler{
 		producer: producer,
+	}
+}
+
+func NewDurableIngestHandler(admitter InboxAdmitter, producer Publisher) *IngestHandler {
+	return &IngestHandler{
+		producer: producer,
+		admitter: admitter,
 	}
 }
 
@@ -34,7 +49,11 @@ func (h *IngestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tenantID := r.URL.Query().Get("tenant_id")
+	tenantID, errCode, errMsg := resolveAuthorizedTenantID(r)
+	if errCode != 0 {
+		http.Error(w, errMsg, errCode)
+		return
+	}
 	if tenantID == "" {
 		http.Error(w, "Bad Request: Missing tenant_id", http.StatusBadRequest)
 		return
@@ -78,7 +97,50 @@ func (h *IngestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Queue to Valkey
+	if eventContainsNullChar(&ev) {
+		http.Error(w, "Bad Request: Null character (U+0000) not allowed", http.StatusBadRequest)
+		return
+	}
+
+	if h.admitter != nil {
+		outcome, hash, err := h.admitter.AdmitInboxEvent(r.Context(), &ev)
+		if err != nil {
+			http.Error(w, "Service Unavailable: Durable inbox admission failed", http.StatusServiceUnavailable)
+			return
+		}
+		if outcome == db.AdmitDuplicate {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":       "duplicate_accepted",
+				"event_id":     ev.EventID,
+				"tenant_id":    ev.TenantID,
+				"payload_hash": hash,
+			})
+			return
+		}
+		if outcome == db.AdmitConflict {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":    "conflict",
+				"event_id":  ev.EventID,
+				"tenant_id": ev.TenantID,
+			})
+			return
+		}
+		// Durable PostgreSQL commit succeeded; Valkey notification is best-effort acceleration.
+		if h.producer != nil {
+			if err := h.producer.Publish(r.Context(), &ev); err != nil {
+				log.Printf("WARN: Valkey notification failed after durable inbox commit for event %s: %v", ev.EventID, err)
+			}
+		}
+		w.WriteHeader(http.StatusAccepted)
+		w.Write([]byte("Accepted\n"))
+		return
+	}
+
+	// Queue to Valkey (legacy path when durable inbox is not wired)
 	if err := h.producer.Publish(r.Context(), &ev); err != nil {
 		http.Error(w, "Internal Server Error: Failed to queue event", http.StatusInternalServerError)
 		return
@@ -87,4 +149,58 @@ func (h *IngestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Successfully queued, ONLY THEN return 202 Accepted
 	w.WriteHeader(http.StatusAccepted)
 	w.Write([]byte("Accepted\n"))
+}
+
+func eventContainsNullChar(ev *events.CanonicalEvent) bool {
+	fields := []string{
+		ev.EventID,
+		ev.TenantID,
+		ev.SiteID,
+		ev.DeviceID,
+		ev.AssetID,
+		ev.SensorID,
+		ev.Source,
+		ev.Category,
+		ev.Action,
+		ev.Severity,
+		ev.Protocol,
+		ev.Src,
+		ev.Dst,
+		ev.RuleID,
+		ev.RuleVersion,
+		ev.StreamGenerationID,
+	}
+	for _, f := range fields {
+		if strings.ContainsRune(f, '\x00') {
+			return true
+		}
+	}
+	for _, slice := range [][]string{ev.AttckEnterprise, ev.AttckICS, ev.QualityFlags} {
+		for _, item := range slice {
+			if strings.ContainsRune(item, '\x00') {
+				return true
+			}
+		}
+	}
+	return valueContainsNullChar(ev.Metadata)
+}
+
+func valueContainsNullChar(v interface{}) bool {
+	switch val := v.(type) {
+	case string:
+		return strings.ContainsRune(val, '\x00')
+	case map[string]interface{}:
+		for k, item := range val {
+			if strings.ContainsRune(k, '\x00') || valueContainsNullChar(item) {
+				return true
+			}
+		}
+	case []interface{}:
+		for _, item := range val {
+			if valueContainsNullChar(item) {
+				return true
+			}
+		}
+	}
+	return false
 }

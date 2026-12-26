@@ -53,7 +53,11 @@ func (h *ScanStatusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tenantID := r.URL.Query().Get("tenant_id")
+	tenantID, errCode, errMsg := resolveAuthorizedTenantID(r)
+	if errCode != 0 {
+		http.Error(w, errMsg, errCode)
+		return
+	}
 	if tenantID == "" || len(tenantID) > 128 || !tenantIDPattern.MatchString(tenantID) {
 		http.Error(w, "Bad Request: Missing or invalid tenant_id", http.StatusBadRequest)
 		return
@@ -192,7 +196,11 @@ func (h *ScanStatusReceiptHandler) ServeHTTP(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	tenantID := r.URL.Query().Get("tenant_id")
+	tenantID, errCode, errMsg := resolveAuthorizedTenantID(r)
+	if errCode != 0 {
+		http.Error(w, errMsg, errCode)
+		return
+	}
 	if tenantID == "" || len(tenantID) > 128 || !tenantIDPattern.MatchString(tenantID) {
 		http.Error(w, "Bad Request: Missing or invalid tenant_id", http.StatusBadRequest)
 		return

@@ -2,17 +2,22 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/stdlib"
 	"redcyberfox/server/internal/api"
 	"redcyberfox/server/internal/config"
 	"redcyberfox/server/internal/db"
-	"redcyberfox/server/internal/queue"
 )
 
 func main() {
@@ -30,8 +35,6 @@ func main() {
 	}
 	defer rdb.Close()
 
-	producer := queue.NewProducer(rdb, "ot_events_stream")
-
 	// 2. Initialize PostgreSQL
 	dbpool, err := config.InitDatabase(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -48,35 +51,94 @@ func main() {
 		log.Fatalf("Repository Init Error: %v", err)
 	}
 
-	// 3. Initialize Handlers
-	ingestHandler := api.NewIngestHandler(producer)
+	// 3. Initialize Handlers (PostgreSQL durable inbox is authoritative; no redundant ot_events_stream publish)
+	ingestHandler := api.NewDurableIngestHandler(db.NewPGInboxAdmitter(dbpool), nil)
 	readHandler := api.NewReadHandler(dbpool)
 	scanStatusHandler := api.NewScanStatusHandler(repo)
 	scanStatusReceiptHandler := api.NewScanStatusReceiptHandler(repo)
 	retentionReadinessHandler := api.NewRetentionReadinessHandler(repo)
 
+	sqlDB := stdlib.OpenDBFromPool(dbpool)
+	authStore := db.NewAgentRegistryStore(sqlDB)
+	opRetentionHandler := api.RequireOperatorOnly(retentionReadinessHandler)
+	var opEventsHandler, opAlertsHandler http.Handler
+	if readHandler != nil {
+		opEventsHandler = api.RequireOperatorOnly(http.HandlerFunc(readHandler.ServeEvents))
+		opAlertsHandler = api.RequireOperatorOnly(http.HandlerFunc(readHandler.ServeAlerts))
+	}
+	if cfg.OIDCIssuer != "" && cfg.OIDCAudience != "" && cfg.OIDCJWKSURL != "" {
+		oidcVerifier := api.NewOIDCVerifier(cfg.OIDCIssuer, cfg.OIDCAudience, cfg.OIDCJWKSURL)
+		opStore := db.NewOperatorRegistryStore(sqlDB)
+		opRetentionHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermRetentionRead, retentionReadinessHandler))
+		if readHandler != nil {
+			opEventsHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermEventsRead, http.HandlerFunc(readHandler.ServeEvents)))
+			opAlertsHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermAlertsRead, http.HandlerFunc(readHandler.ServeAlerts)))
+		}
+	}
 	mux := newServerMux(
-		ingestHandler,
-		scanStatusHandler,
-		scanStatusReceiptHandler,
-		retentionReadinessHandler,
-		readHandler,
+		api.AgentAuthMiddleware(authStore, ingestHandler),
+		api.AgentAuthMiddleware(authStore, scanStatusHandler),
+		api.AgentAuthMiddleware(authStore, scanStatusReceiptHandler),
+		opRetentionHandler,
+		nil,
 	)
+	if opEventsHandler != nil {
+		mux.Handle("/v1/events", opEventsHandler)
+	}
+	if opAlertsHandler != nil {
+		mux.Handle("/v1/alerts", opAlertsHandler)
+	}
+
+	tlsCfg, err := buildServerTLSConfig(cfg)
+	if err != nil {
+		log.Fatalf("TLS configuration error: %v", err)
+	}
 
 	server := &http.Server{
 		Addr:              cfg.APIAddr,
 		Handler:           mux,
+		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
+	var healthServer *http.Server
+	if cfg.HealthAddr != "" {
+		healthMux := http.NewServeMux()
+		healthMux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		})
+		healthServer = &http.Server{
+			Addr:              cfg.HealthAddr,
+			Handler:           healthMux,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       5 * time.Second,
+			WriteTimeout:      5 * time.Second,
+			IdleTimeout:       30 * time.Second,
+		}
+		go func() {
+			log.Printf("Health listener on %s\n", healthServer.Addr)
+			if err := healthServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("Health ListenAndServe error: %v", err)
+			}
+		}()
+	}
+
 	// 4. Graceful Shutdown
 	go func() {
-		log.Printf("Server listening on %s\n", server.Addr)
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("ListenAndServe error: %v", err)
+		log.Printf("Server listening on %s (tls=%v)\n", server.Addr, tlsCfg != nil)
+		var serveErr error
+		if tlsCfg != nil {
+			serveErr = server.ListenAndServeTLS("", "")
+		} else {
+			serveErr = server.ListenAndServe()
+		}
+		if serveErr != nil && serveErr != http.ErrServerClosed {
+			log.Fatalf("ListenAndServe error: %v", serveErr)
 		}
 	}()
 
@@ -118,12 +180,59 @@ func newServerMux(
 		mux.Handle("/v1/retention/readiness", retentionReadinessHandler)
 	}
 	if readHandler != nil {
-		mux.HandleFunc("/v1/events", readHandler.ServeEvents)
-		mux.HandleFunc("/v1/alerts", readHandler.ServeAlerts)
+		mux.Handle("/v1/events", api.RequireOperatorOnly(http.HandlerFunc(readHandler.ServeEvents)))
+		mux.Handle("/v1/alerts", api.RequireOperatorOnly(http.HandlerFunc(readHandler.ServeAlerts)))
 	}
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("OK"))
 	})
 	return mux
+}
+
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func buildServerTLSConfig(cfg config.Config) (*tls.Config, error) {
+	hasAnyTLS := cfg.TLSCertFile != "" || cfg.TLSKeyFile != "" || cfg.TLSClientCAFile != ""
+	if !hasAnyTLS {
+		if !isLoopbackAddr(cfg.APIAddr) {
+			return nil, fmt.Errorf("non-loopback API_ADDR %q requires TLS 1.3 mTLS configuration", cfg.APIAddr)
+		}
+		if !cfg.AllowInsecureLoopback {
+			return nil, fmt.Errorf("plaintext loopback API_ADDR %q requires explicit API_ALLOW_INSECURE_LOOPBACK=true", cfg.APIAddr)
+		}
+		return nil, nil
+	}
+	if cfg.TLSCertFile == "" || cfg.TLSKeyFile == "" || cfg.TLSClientCAFile == "" {
+		return nil, fmt.Errorf("API_TLS_CERT_FILE, API_TLS_KEY_FILE, and API_TLS_CLIENT_CA_FILE must all be set")
+	}
+	cert, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load server TLS keypair: %w", err)
+	}
+	caPEM, err := os.ReadFile(cfg.TLSClientCAFile)
+	if err != nil {
+		return nil, fmt.Errorf("read client CA file: %w", err)
+	}
+	caPool := x509.NewCertPool()
+	if !caPool.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("parse client CA PEM: invalid certificate(s)")
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    caPool,
+		Certificates: []tls.Certificate{cert},
+	}, nil
 }

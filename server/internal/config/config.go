@@ -14,6 +14,14 @@ import (
 
 type Config struct {
 	APIAddr                  string
+	HealthAddr               string
+	TLSCertFile              string
+	TLSKeyFile               string
+	TLSClientCAFile          string
+	AllowInsecureLoopback    bool
+	OIDCIssuer               string
+	OIDCAudience             string
+	OIDCJWKSURL              string
 	ValkeyAddr               string
 	DatabaseURL              string
 	QuarantineEncryptionKey  string
@@ -26,6 +34,14 @@ func LoadConfig() Config {
 
 	cfg := Config{
 		APIAddr:                  os.Getenv("API_ADDR"),
+		HealthAddr:               os.Getenv("API_HEALTH_ADDR"),
+		TLSCertFile:              os.Getenv("API_TLS_CERT_FILE"),
+		TLSKeyFile:               os.Getenv("API_TLS_KEY_FILE"),
+		TLSClientCAFile:          os.Getenv("API_TLS_CLIENT_CA_FILE"),
+		AllowInsecureLoopback:    os.Getenv("API_ALLOW_INSECURE_LOOPBACK") == "true",
+		OIDCIssuer:               os.Getenv("API_OIDC_ISSUER"),
+		OIDCAudience:             os.Getenv("API_OIDC_AUDIENCE"),
+		OIDCJWKSURL:              os.Getenv("API_OIDC_JWKS_URL"),
 		ValkeyAddr:               os.Getenv("VALKEY_ADDR"),
 		DatabaseURL:              os.Getenv("DATABASE_URL"),
 		QuarantineEncryptionKey:  strings.TrimSpace(os.Getenv("QUARANTINE_ENCRYPTION_KEY")),

@@ -12,6 +12,9 @@ import (
 
 type Config struct {
 	APIAddr                  string   `json:"api_addr"`
+	TLSCertFile              string   `json:"tls_cert_file,omitempty"`
+	TLSKeyFile               string   `json:"tls_key_file,omitempty"`
+	TLSCAFile                string   `json:"tls_ca_file,omitempty"`
 	TenantID                 string   `json:"tenant_id"`
 	SiteID                   string   `json:"site_id"`
 	ProcessInterval          string   `json:"process_interval,omitempty"`
