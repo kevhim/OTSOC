@@ -90,8 +90,14 @@ jobs:
           go vet ./...
           go vet -tags=yara_x ./...
 
+      - name: Apply DB Migrations
+        run: |
+          for f in $(LC_ALL=C ls server/migrations/*.sql | sort); do
+            psql -v ON_ERROR_STOP=1 "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable" -f "$f"
+          done
+
       - name: Go Test (Full Suite)
-        run: go test -count=1 -v ./...
+        run: go test -p 1 -count=1 -v ./...
         env:
           DATABASE_URL: "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable"
           VALKEY_ADDR: "localhost:6379"
@@ -174,12 +180,6 @@ jobs:
         env:
           DATABASE_URL: "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable"
           VALKEY_ADDR: "localhost:6379"
-
-      - name: Apply DB Migrations
-        run: |
-          for f in server/migrations/*.sql; do
-            psql "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable" -f "$f"
-          done
 
       - name: Start API & Worker for E2E
         run: |

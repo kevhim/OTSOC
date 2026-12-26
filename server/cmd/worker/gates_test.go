@@ -56,30 +56,38 @@ func TestGateA_LeaseHeartbeatAndRenewalFailure_LivePostgres(t *testing.T) {
 		_, _ = pool.Exec(context.Background(), `DELETE FROM ingestion_inbox WHERE event_id = $1`, ev.EventID)
 	}()
 
-	// 1. Worker A claims with short 120ms lease, renews at 60ms for 1s; Worker B cannot steal at 140ms.
-	itemsA, err := db.ClaimPendingInboxEvents(ctx, pool, "worker-A", 120*time.Millisecond, 10)
-	if err != nil || len(itemsA) == 0 {
+	// 1. Worker A claims with 500ms lease, renews promptly for 5s; Worker B cannot steal after original expiry.
+	var origExpiry time.Time
+	itemsA, err := db.ClaimPendingInboxEvents(ctx, pool, "worker-A", 500*time.Millisecond, 10)
+	if err != nil {
 		t.Fatalf("worker-A claim failed: %v", err)
 	}
-	time.Sleep(60 * time.Millisecond)
-	if err := db.RenewInboxLease(ctx, pool, ev.TenantID, ev.EventID, "worker-A", 1*time.Second); err != nil {
+	itemA, ok := findInboxItemByEventID(itemsA, ev.EventID)
+	if !ok {
+		t.Fatalf("worker-A claim did not return target event %s (got %d items)", ev.EventID, len(itemsA))
+	}
+	if err := pool.QueryRow(ctx, `SELECT lease_expires_at FROM ingestion_inbox WHERE tenant_id = $1 AND event_id = $2`, ev.TenantID, ev.EventID).Scan(&origExpiry); err != nil {
+		t.Fatalf("query original lease_expires_at failed: %v", err)
+	}
+	if err := db.RenewInboxLease(ctx, pool, ev.TenantID, ev.EventID, "worker-A", 5*time.Second); err != nil {
 		t.Fatalf("RenewInboxLease failed: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond) // past original 120ms lease
+	waitPastDBClock(ctx, t, pool, origExpiry)
 	itemsB, err := db.ClaimPendingInboxEvents(ctx, pool, "worker-B", 1*time.Second, 10)
 	if err != nil {
 		t.Fatalf("worker-B claim failed: %v", err)
 	}
-	for _, it := range itemsB {
-		if it.EventID == ev.EventID {
-			t.Fatalf("worker-B stole renewed lease from worker-A")
-		}
+	if _, stolen := findInboxItemByEventID(itemsB, ev.EventID); stolen {
+		t.Fatalf("worker-B stole renewed lease from worker-A")
 	}
-	if err := ProcessInboxItem(ctx, pool, itemsA[0], "worker-A"); err != nil {
-		t.Fatalf("worker-A ProcessInboxItem failed: %v", err)
+	if err := ProcessInboxItem(ctx, pool, itemA, "worker-A"); err != nil {
+		var status, claimedBy string
+		var leaseExpiresAt, dbNow time.Time
+		_ = pool.QueryRow(ctx, `SELECT status, COALESCE(claimed_by, ''), lease_expires_at, clock_timestamp() FROM ingestion_inbox WHERE tenant_id = $1 AND event_id = $2`, ev.TenantID, ev.EventID).Scan(&status, &claimedBy, &leaseExpiresAt, &dbNow)
+		t.Fatalf("worker-A ProcessInboxItem failed: %v (row status=%q claimed_by=%q lease_expires_at=%s db_now=%s)", err, status, claimedBy, leaseExpiresAt.Format(time.RFC3339Nano), dbNow.Format(time.RFC3339Nano))
 	}
 
-	// 2. Renewal failure: Worker A's 20ms lease expires, Worker B claims, Worker A's renew & complete fail with ErrStaleLease.
+	// 2. Renewal failure: Worker A's 100ms lease expires, Worker B claims, Worker A's renew & complete fail with ErrStaleLease.
 	ev2 := newTestCanonicalEvent("tenant-gate-a", 2)
 	if _, _, err := db.AdmitInboxEvent(ctx, pool, ev2); err != nil {
 		t.Fatalf("AdmitInboxEvent ev2 failed: %v", err)
@@ -88,13 +96,25 @@ func TestGateA_LeaseHeartbeatAndRenewalFailure_LivePostgres(t *testing.T) {
 		_, _ = pool.Exec(context.Background(), `DELETE FROM events WHERE event_id = $1`, ev2.EventID)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM ingestion_inbox WHERE event_id = $1`, ev2.EventID)
 	}()
-	if _, err := db.ClaimPendingInboxEvents(ctx, pool, "worker-A", 20*time.Millisecond, 10); err != nil {
+	itemsA2, err := db.ClaimPendingInboxEvents(ctx, pool, "worker-A", 100*time.Millisecond, 10)
+	if err != nil {
 		t.Fatalf("worker-A claim ev2 failed: %v", err)
 	}
-	time.Sleep(35 * time.Millisecond)
+	if _, ok := findInboxItemByEventID(itemsA2, ev2.EventID); !ok {
+		t.Fatalf("worker-A claim ev2 did not return target event %s (got %d items)", ev2.EventID, len(itemsA2))
+	}
+	var ev2Expiry time.Time
+	if err := pool.QueryRow(ctx, `SELECT lease_expires_at FROM ingestion_inbox WHERE tenant_id = $1 AND event_id = $2`, ev2.TenantID, ev2.EventID).Scan(&ev2Expiry); err != nil {
+		t.Fatalf("query ev2 lease_expires_at failed: %v", err)
+	}
+	waitPastDBClock(ctx, t, pool, ev2Expiry)
 	itemsB2, err := db.ClaimPendingInboxEvents(ctx, pool, "worker-B", 5*time.Second, 10)
-	if err != nil || len(itemsB2) == 0 {
+	if err != nil {
 		t.Fatalf("worker-B reclaim ev2 failed: %v", err)
+	}
+	itemB2, ok := findInboxItemByEventID(itemsB2, ev2.EventID)
+	if !ok {
+		t.Fatalf("worker-B reclaim ev2 did not return target event %s (got %d items)", ev2.EventID, len(itemsB2))
 	}
 	if err := db.RenewInboxLease(ctx, pool, ev2.TenantID, ev2.EventID, "worker-A", 1*time.Second); !errors.Is(err, db.ErrStaleLease) {
 		t.Fatalf("expected ErrStaleLease on stale worker-A renew, got %v", err)
@@ -102,9 +122,34 @@ func TestGateA_LeaseHeartbeatAndRenewalFailure_LivePostgres(t *testing.T) {
 	if err := db.CompleteInboxEvent(ctx, pool, ev2.TenantID, ev2.EventID, "worker-A"); !errors.Is(err, db.ErrStaleLease) {
 		t.Fatalf("expected ErrStaleLease on stale worker-A complete, got %v", err)
 	}
-	if err := ProcessInboxItem(ctx, pool, itemsB2[0], "worker-B"); err != nil {
-		t.Fatalf("worker-B ProcessInboxItem ev2 failed: %v", err)
+	if err := ProcessInboxItem(ctx, pool, itemB2, "worker-B"); err != nil {
+		var status, claimedBy string
+		var leaseExpiresAt, dbNow time.Time
+		_ = pool.QueryRow(ctx, `SELECT status, COALESCE(claimed_by, ''), lease_expires_at, clock_timestamp() FROM ingestion_inbox WHERE tenant_id = $1 AND event_id = $2`, ev2.TenantID, ev2.EventID).Scan(&status, &claimedBy, &leaseExpiresAt, &dbNow)
+		t.Fatalf("worker-B ProcessInboxItem ev2 failed: %v (row status=%q claimed_by=%q lease_expires_at=%s db_now=%s)", err, status, claimedBy, leaseExpiresAt.Format(time.RFC3339Nano), dbNow.Format(time.RFC3339Nano))
 	}
+}
+
+func findInboxItemByEventID(items []db.InboxItem, eventID string) (db.InboxItem, bool) {
+	for _, it := range items {
+		if it.EventID == eventID {
+			return it, true
+		}
+	}
+	return db.InboxItem{}, false
+}
+
+func waitPastDBClock(ctx context.Context, t *testing.T, pool *pgxpool.Pool, target time.Time) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var past bool
+		if err := pool.QueryRow(ctx, `SELECT clock_timestamp() > $1`, target).Scan(&past); err == nil && past {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for DB clock_timestamp() to pass %s", target.Format(time.RFC3339Nano))
 }
 
 func TestGateB_CrashBeforeCompletion_LivePostgres(t *testing.T) {
