@@ -373,7 +373,7 @@ func TestForwarder_Accounting(t *testing.T) {
 	}
 }
 
-func TestForwarder_409Conflict_MovesToDLQWithoutRetrying(t *testing.T) {
+func TestForwarder_409Conflict_PreservesInQueueWithMarkFailed(t *testing.T) {
 	store := &MockStorage{
 		events: []*events.CanonicalEvent{
 			{
@@ -402,11 +402,11 @@ func TestForwarder_409Conflict_MovesToDLQWithoutRetrying(t *testing.T) {
 
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	if len(store.dlq) != 1 || store.dlq[0] != "ev-409" {
-		t.Fatalf("expected conflicting event moved to DLQ on HTTP 409, dlq=%v", store.dlq)
+	if len(store.dlq) != 0 || len(store.removed) != 0 {
+		t.Fatalf("expected 0 DLQ moves and 0 removals on HTTP 409 conflict, dlq=%v removed=%v", store.dlq, store.removed)
 	}
-	if len(store.failed) != 0 || len(store.removed) != 0 {
-		t.Fatalf("expected 0 retries/removals on HTTP 409 conflict, failed=%v removed=%v", store.failed, store.removed)
+	if len(store.failed) != 1 || store.failed[0] != "ev-409" {
+		t.Fatalf("expected ev-409 marked failed in durable queue on HTTP 409, failed=%v", store.failed)
 	}
 }
 
