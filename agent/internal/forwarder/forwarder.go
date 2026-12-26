@@ -3,6 +3,8 @@ package forwarder
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -293,9 +295,9 @@ func (f *Forwarder) run(ctx context.Context) {
 		} else {
 			f.processPending(ctx)
 			f.processPendingScanStatuses(ctx)
-			if f.experimentalV2Ranges.Load() {
-				f.processPendingScanRanges(ctx)
-			}
+		}
+		if f.experimentalV2Ranges.Load() {
+			f.processPendingScanRanges(ctx)
 		}
 
 		fromWakeup = false
@@ -495,21 +497,69 @@ func (f *Forwarder) sendEventInternal(ctx context.Context, event *events.Canonic
 		return true
 	}
 
-	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict { // 400 / 409
+	if resp.StatusCode == http.StatusConflict { // 409
+		bodyStr := string(body)
+		sum := sha256.Sum256(payload)
+		payloadHash := hex.EncodeToString(sum[:])
+		if isVerifiedIdempotentDuplicate(body, event, f.tenantID, payloadHash) {
+			f.accMu.Lock()
+			f.httpAcceptedTotal++
+			f.accMu.Unlock()
+			if !deferRemove {
+				if err := f.storage.RemoveEvent(ctx, event.EventID); err != nil {
+					f.accMu.Lock()
+					f.localRemovalErrorsTotal++
+					f.accMu.Unlock()
+					log.Printf("CRITICAL: Failed to remove idempotent-duplicate event %s after 409 response: %v", event.EventID, err)
+				} else {
+					f.accMu.Lock()
+					f.localRemovedTotal++
+					f.accMu.Unlock()
+				}
+			}
+			return true
+		}
+		// Conflicting payload or stream identity: preserve event and surface conflict.
+		if len(bodyStr) > 512 {
+			bodyStr = bodyStr[:512] + "...(truncated)"
+		}
 		f.accMu.Lock()
-		f.dlqTotal++
+		f.retryTotal++
 		f.accMu.Unlock()
+		log.Printf("ERROR: HTTP 409 conflict for event %s (preserving in queue): %s", event.EventID, bodyStr)
+		if err := f.storage.MarkFailed(ctx, event.EventID, 0, fmt.Errorf("HTTP 409 conflict: %s", bodyStr)); err != nil {
+			log.Printf("CRITICAL: Failed to mark event %s as failed (HTTP 409): %v", event.EventID, err)
+		}
+		return false
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden { // 401 / 403
 		bodyStr := string(body)
 		if len(bodyStr) > 512 {
 			bodyStr = bodyStr[:512] + "...(truncated)"
 		}
-		failureType := "http_400"
-		if resp.StatusCode == http.StatusConflict {
-			failureType = "http_409_stream_conflict"
+		f.accMu.Lock()
+		f.retryTotal++
+		f.accMu.Unlock()
+		log.Printf("CRITICAL: Authentication/authorization failure (HTTP %d) for event %s; preserving event in durable queue until credentials/policy are corrected: %s", resp.StatusCode, event.EventID, bodyStr)
+		if err := f.storage.MarkFailed(ctx, event.EventID, 0, fmt.Errorf("HTTP %d auth/policy error: %s", resp.StatusCode, bodyStr)); err != nil {
+			log.Printf("CRITICAL: Failed to mark event %s as failed (HTTP %d): %v", event.EventID, resp.StatusCode, err)
+		}
+		return false
+	}
+
+	if failureType, isPermanent := classifyPermanentEventHTTPFailure(resp.StatusCode); isPermanent {
+		bodyStr := string(body)
+		if len(bodyStr) > 512 {
+			bodyStr = bodyStr[:512] + "...(truncated)"
 		}
 		if err := f.storage.MoveToDLQ(ctx, event, failureType, bodyStr); err != nil {
-			log.Printf("CRITICAL: Failed to move event %s to DLQ after %d: %v", event.EventID, resp.StatusCode, err)
+			log.Printf("CRITICAL: Failed to move event %s to DLQ after %d (preserving in queue): %v", event.EventID, resp.StatusCode, err)
+			return false
 		}
+		f.accMu.Lock()
+		f.dlqTotal++
+		f.accMu.Unlock()
 		return false
 	}
 
@@ -535,6 +585,47 @@ func (f *Forwarder) sendEventInternal(ctx context.Context, event *events.Canonic
 		log.Printf("CRITICAL: Failed to mark event %s as failed (HTTP %d): %v", event.EventID, resp.StatusCode, err)
 	}
 	return false
+}
+
+// classifyPermanentEventHTTPFailure classifies HTTP status codes that represent
+// permanent client/payload validation failures (400, 413, 422) and should move
+// to DLQ immediately rather than retrying indefinitely.
+// 401/403 (auth/policy) and 409 (conflict) are intentionally excluded so they
+// never cause irreversible event loss.
+func classifyPermanentEventHTTPFailure(statusCode int) (string, bool) {
+	switch statusCode {
+	case http.StatusBadRequest:
+		return "http_400", true
+	case http.StatusRequestEntityTooLarge:
+		return "http_413_payload_too_large", true
+	case http.StatusUnprocessableEntity:
+		return "http_422_unprocessable_entity", true
+	default:
+		return "", false
+	}
+}
+
+type conflictDuplicateProof struct {
+	Status      string `json:"status"`
+	EventID     string `json:"event_id"`
+	TenantID    string `json:"tenant_id"`
+	PayloadHash string `json:"payload_hash"`
+}
+
+func isVerifiedIdempotentDuplicate(body []byte, event *events.CanonicalEvent, expectedTenantID, payloadHash string) bool {
+	if event == nil || event.EventID == "" || expectedTenantID == "" || event.TenantID != expectedTenantID || payloadHash == "" {
+		return false
+	}
+	var proof conflictDuplicateProof
+	if err := json.Unmarshal(body, &proof); err != nil {
+		return false
+	}
+	if proof.Status != "duplicate_accepted" && proof.Status != "already_exists" {
+		return false
+	}
+	return proof.EventID == event.EventID &&
+		proof.TenantID == expectedTenantID &&
+		proof.PayloadHash == payloadHash
 }
 
 type statusMutationSink struct {
@@ -1276,7 +1367,10 @@ func (f *Forwarder) processPendingScanRanges(ctx context.Context) {
 		if resp.StatusCode == http.StatusOK {
 			_ = json.NewDecoder(resp.Body).Decode(&out)
 			for _, iv := range out.AcceptedRanges {
-				_ = rs.AckScanRangeInterval(ctx, r.TenantID, r.DeviceID, r.StreamGenerationID, r.StartSeq, iv[0], iv[1])
+				if ackErr := rs.AckScanRangeInterval(ctx, r.TenantID, r.DeviceID, r.StreamGenerationID, r.StartSeq, iv[0], iv[1]); ackErr != nil {
+					log.Printf("[Forwarder] AckScanRangeInterval failed for range %s [%d..%d]: %v", r.RangeID, iv[0], iv[1], ackErr)
+					break
+				}
 			}
 		}
 		_ = resp.Body.Close()
