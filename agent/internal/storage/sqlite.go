@@ -1939,6 +1939,16 @@ func (s *SQLiteStorage) pruneQuotaBatchDetailedOn(ctx context.Context, runner sq
 		})
 	}
 
+	pruneIDs := make([]string, 0, len(args))
+	for _, a := range args {
+		if idStr, ok := a.(string); ok && idStr != "" {
+			pruneIDs = append(pruneIDs, idStr)
+		}
+	}
+	if err := s.preserveCompactSequenceIdentitiesTx(ctx, tx, pruneIDs); err != nil {
+		return outcome, err
+	}
+
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM events WHERE event_id IN (%s)`, placeholders), args...); err != nil {
 		return outcome, err
 	}
@@ -2722,6 +2732,10 @@ func (s *SQLiteStorage) moveRawToDLQInTx(ctx context.Context, tx sqlQueryRunner,
 		return false, err
 	}
 
+	if err := s.preserveCompactSequenceIdentitiesTx(ctx, tx, []string{eventID}); err != nil {
+		return false, err
+	}
+
 	_, err = tx.ExecContext(ctx, "DELETE FROM events WHERE event_id = ?", eventID)
 	if err != nil {
 		return false, err
@@ -2857,6 +2871,138 @@ func (s *SQLiteStorage) RemoveEventsBatch(ctx context.Context, eventIDs []string
 	return nil
 }
 
+func (s *SQLiteStorage) preserveCompactSequenceIdentitiesTx(ctx context.Context, tx sqlQueryRunner, ids []string) error {
+	w := s.activeWriter()
+	if w == nil || !w.experimentalCompactSeqRanges.Load() || len(ids) == 0 {
+		return nil
+	}
+	const chunkSize = 64
+	for start := 0; start < len(ids); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		args := make([]interface{}, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		// Verify any non-PENDING_SCAN event in detection_sequence_states has matching tenant_id and source_event_id.
+		var stateMismatchCount int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM events e
+			JOIN detection_sequence_states s
+			  ON s.device_id = e.device_id
+			 AND s.stream_generation_id = e.stream_generation_id
+			 AND s.seq_no = e.seq_no
+			WHERE e.event_id IN (`+placeholders+`)
+			  AND e.seq_no >= 1
+			  AND s.disposition != ?
+			  AND (s.tenant_id != COALESCE(json_extract(e.payload, '$.tenant_id'), '') OR s.source_event_id != e.event_id)
+		`, append(args, SequenceDispositionPendingScan)...).Scan(&stateMismatchCount); err != nil {
+			return fmt.Errorf("check non-pending sequence state match: %w", err)
+		}
+		if stateMismatchCount > 0 {
+			return fmt.Errorf("%w: non-pending sequence state identity/tenant mismatch (%d rows)", ErrStoreFailedBeforeCommit, stateMismatchCount)
+		}
+
+		// For PENDING_SCAN events (not in detection_sequence_states with a non-PENDING_SCAN disposition),
+		// require exactly one matching PENDING_SCAN range and preserve exact SourceEventID.
+		var rangeMismatchCount int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM events e
+			WHERE e.event_id IN (`+placeholders+`)
+			  AND e.seq_no >= 1
+			  AND NOT EXISTS (
+				SELECT 1 FROM detection_sequence_states s
+				WHERE s.device_id = e.device_id
+				  AND s.stream_generation_id = e.stream_generation_id
+				  AND s.seq_no = e.seq_no
+				  AND s.disposition != ?
+			  )
+			  AND (
+				SELECT COUNT(*)
+				FROM detection_sequence_ranges r
+				WHERE r.device_id = e.device_id
+				  AND r.stream_generation_id = e.stream_generation_id
+				  AND r.start_seq <= e.seq_no
+				  AND r.end_seq >= e.seq_no
+				  AND r.tenant_id = COALESCE(json_extract(e.payload, '$.tenant_id'), '')
+				  AND r.disposition = ?
+			  ) != 1
+		`, append(append(args, SequenceDispositionPendingScan), SequenceDispositionPendingScan)...).Scan(&rangeMismatchCount); err != nil {
+			return fmt.Errorf("check compact sequence range match: %w", err)
+		}
+		if rangeMismatchCount > 0 {
+			return fmt.Errorf("%w: compact sequence range missing, overlapping, or tenant-mismatched (%d rows)", ErrStoreFailedBeforeCommit, rangeMismatchCount)
+		}
+		var hasScanRanges int
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='detection_scan_ranges')`).Scan(&hasScanRanges); err != nil {
+			return fmt.Errorf("check detection_scan_ranges existence: %w", err)
+		}
+		scanRangeExclude := ""
+		if hasScanRanges == 1 {
+			scanRangeExclude = `
+			  AND NOT EXISTS (
+				SELECT 1 FROM detection_scan_ranges sr
+				WHERE sr.tenant_id = COALESCE(json_extract(e.payload, '$.tenant_id'), '')
+				  AND sr.device_id = e.device_id
+				  AND sr.stream_generation_id = e.stream_generation_id
+				  AND sr.start_seq <= e.seq_no
+				  AND sr.end_seq >= e.seq_no
+			  )`
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO detection_sequence_identities (
+				device_id, stream_generation_id, seq_no, source_event_id
+			)
+			SELECT e.device_id, e.stream_generation_id, e.seq_no, e.event_id
+			FROM events e
+			WHERE e.event_id IN (`+placeholders+`)
+			  AND e.seq_no >= 1
+			  AND e.device_id != ''
+			  AND e.stream_generation_id != ''
+			  AND COALESCE(json_extract(e.payload, '$.tenant_id'), '') != ''
+			  AND NOT EXISTS (
+				SELECT 1 FROM detection_sequence_states s
+				WHERE s.device_id = e.device_id
+				  AND s.stream_generation_id = e.stream_generation_id
+				  AND s.seq_no = e.seq_no
+				  AND s.disposition != ?
+			  )`+scanRangeExclude+`
+		`, append(args, SequenceDispositionPendingScan)...); err != nil {
+			return fmt.Errorf("preserve compact sequence identities: %w", err)
+		}
+		var conflictCount int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM detection_sequence_identities d
+			JOIN events e
+			  ON d.device_id = e.device_id
+			 AND d.stream_generation_id = e.stream_generation_id
+			 AND d.seq_no = e.seq_no
+			WHERE e.event_id IN (`+placeholders+`)
+			  AND NOT EXISTS (
+				SELECT 1 FROM detection_sequence_states s
+				WHERE s.device_id = e.device_id
+				  AND s.stream_generation_id = e.stream_generation_id
+				  AND s.seq_no = e.seq_no
+				  AND s.disposition != ?
+			  )`+scanRangeExclude+`
+			  AND d.source_event_id != e.event_id
+		`, append(args, SequenceDispositionPendingScan)...).Scan(&conflictCount); err != nil {
+			return fmt.Errorf("verify compact sequence identity match: %w", err)
+		}
+		if conflictCount > 0 {
+			return fmt.Errorf("%w: contradictory detection_sequence_identities conflict (%d rows)", ErrStoreFailedBeforeCommit, conflictCount)
+		}
+	}
+	return nil
+}
+
 func (s *SQLiteStorage) removeEventsFastInTx(ctx context.Context, tx sqlQueryRunner, eventIDs []string) (bool, error) {
 	ids := make([]string, 0, len(eventIDs))
 	for _, eid := range eventIDs {
@@ -2873,6 +3019,9 @@ func (s *SQLiteStorage) removeEventsFastInTx(ctx context.Context, tx sqlQueryRun
 		return false, err
 	}
 	if hasRefs == 0 {
+		if err := s.preserveCompactSequenceIdentitiesTx(ctx, tx, ids); err != nil {
+			return false, err
+		}
 		const chunkSize = 64
 		for start := 0; start < len(ids); start += chunkSize {
 			end := start + chunkSize
@@ -2915,6 +3064,10 @@ func (s *SQLiteStorage) removeEventCoreInTx(ctx context.Context, tx sqlQueryRunn
 		tenantID = parsePayloadForLoss(deletedPayload).TenantID
 	} else if !errors.Is(scanErr, sql.ErrNoRows) {
 		return false, scanErr
+	}
+
+	if err := s.preserveCompactSequenceIdentitiesTx(ctx, tx, []string{eventID}); err != nil {
+		return false, err
 	}
 
 	if _, err := tx.ExecContext(ctx, "DELETE FROM events WHERE event_id = ?", eventID); err != nil {

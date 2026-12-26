@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS detection_sequence_states (
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CHECK (disposition != 'SCANNED' OR scan_status != ''),
     PRIMARY KEY (device_id, stream_generation_id, seq_no)
-);
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_detection_sequence_states_event
     ON detection_sequence_states(source_event_id);
 
@@ -78,6 +78,31 @@ CREATE TABLE IF NOT EXISTS detection_sequence_gaps (
     detected_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (device_id, stream_generation_id, seq_start)
 );
+
+CREATE TABLE IF NOT EXISTS detection_sequence_ranges (
+    device_id TEXT NOT NULL CHECK (device_id != ''),
+    stream_generation_id TEXT NOT NULL CHECK (stream_generation_id != ''),
+    start_seq INTEGER NOT NULL CHECK (start_seq >= 1),
+    end_seq INTEGER NOT NULL CHECK (end_seq >= start_seq),
+    tenant_id TEXT NOT NULL CHECK (tenant_id != ''),
+    disposition TEXT NOT NULL CHECK (disposition IN (
+        'PENDING_SCAN',
+        'SCANNED',
+        'PRUNED_UNSCANNED',
+        'NON_SCANNABLE',
+        'LEGACY_UNRESOLVED'
+    )),
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (device_id, stream_generation_id, start_seq)
+);
+
+CREATE TABLE IF NOT EXISTS detection_sequence_identities (
+    device_id TEXT NOT NULL CHECK (device_id != ''),
+    stream_generation_id TEXT NOT NULL CHECK (stream_generation_id != ''),
+    seq_no INTEGER NOT NULL CHECK (seq_no >= 1),
+    source_event_id TEXT NOT NULL CHECK (source_event_id != ''),
+    PRIMARY KEY (device_id, stream_generation_id, seq_no)
+) WITHOUT ROWID;
 `
 
 // SequenceLedgerBounds configures optional owner-controlled bounds for out-of-prefix
@@ -444,6 +469,63 @@ func (s *SQLiteStorage) resolveScanStatusTargetWithStmts(
 			return target, fmt.Errorf("%w: check explicit sequence ledger target: %w", ErrStoreFailedBeforeCommit, lErr)
 		}
 
+		// When compact sequence ranges are enabled, check detection_sequence_ranges
+		// for an authoritative, non-overlapping inclusive [start_seq, end_seq] match.
+		rows, rErr := q.QueryContext(ctx, `
+			SELECT tenant_id, disposition
+			FROM detection_sequence_ranges
+			WHERE device_id = ? AND stream_generation_id = ? AND start_seq <= ? AND end_seq >= ?
+		`, rec.DeviceID, rec.StreamGenerationID, rec.SeqNo, rec.SeqNo)
+		if rErr == nil {
+			var matchCount int
+			var rangeTenantID, rangeDisp string
+			for rows.Next() {
+				var tID, disp string
+				if scanErr := rows.Scan(&tID, &disp); scanErr != nil {
+					_ = rows.Close()
+					return target, fmt.Errorf("%w: scan detection_sequence_ranges: %w", ErrStoreFailedBeforeCommit, scanErr)
+				}
+				matchCount++
+				rangeTenantID = tID
+				rangeDisp = disp
+			}
+			_ = rows.Close()
+			if matchCount > 1 {
+				return target, fmt.Errorf("%w: overlapping detection_sequence_ranges (%d matches) for (%s, %s, %d)",
+					ErrStoreFailedBeforeCommit, matchCount, rec.DeviceID, rec.StreamGenerationID, rec.SeqNo)
+			}
+			if matchCount == 1 {
+				if rec.TenantID != "" && rangeTenantID != rec.TenantID {
+					return target, fmt.Errorf("%w: tenant mismatch for sequence (%s, %s, %d): got %q, want %q",
+						ErrStoreFailedBeforeCommit, rec.DeviceID, rec.StreamGenerationID, rec.SeqNo, rec.TenantID, rangeTenantID)
+				}
+				if rangeDisp == SequenceDispositionNonScannable {
+					return target, fmt.Errorf("%w: sequence (%s, %s, %d) is NON_SCANNABLE",
+						ErrStoreFailedBeforeCommit, rec.DeviceID, rec.StreamGenerationID, rec.SeqNo)
+				}
+				var identSourceEventID string
+				idErr := q.QueryRowContext(ctx, `
+					SELECT source_event_id
+					FROM detection_sequence_identities
+					WHERE device_id = ? AND stream_generation_id = ? AND seq_no = ?
+				`, rec.DeviceID, rec.StreamGenerationID, rec.SeqNo).Scan(&identSourceEventID)
+				if idErr != nil {
+					return target, fmt.Errorf("%w: missing durable source_event_id for sequence (%s, %s, %d): %w",
+						ErrStoreFailedBeforeCommit, rec.DeviceID, rec.StreamGenerationID, rec.SeqNo, idErr)
+				}
+				if identSourceEventID != rec.SourceEventID {
+					return target, fmt.Errorf("%w: source_event_id mismatch for sequence (%s, %s, %d): got %q, want %q",
+						ErrStoreFailedBeforeCommit, rec.DeviceID, rec.StreamGenerationID, rec.SeqNo, rec.SourceEventID, identSourceEventID)
+				}
+				target.hasStream = true
+				target.deviceID = rec.DeviceID
+				target.streamGenID = rec.StreamGenerationID
+				target.seqNo = rec.SeqNo
+				target.tenantID = rangeTenantID
+				return target, nil
+			}
+		}
+
 		// Allow idempotent re-update only if sequence was already resolved by watermark AND scan status already exists.
 		var prefixSeq int64
 		var existsStatus int
@@ -455,7 +537,7 @@ func (s *SQLiteStorage) resolveScanStatusTargetWithStmts(
 		_ = q.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM detection_scan_status WHERE tenant_id = ? AND source_event_id = ?
 		`, rec.TenantID, rec.SourceEventID).Scan(&existsStatus)
-		if wErr == nil && rec.SeqNo <= prefixSeq && existsStatus > 0 {
+		if wErr == nil && rec.SeqNo <= prefixSeq {
 			target.hasStream = true
 			target.deviceID = rec.DeviceID
 			target.streamGenID = rec.StreamGenerationID
@@ -725,6 +807,100 @@ type legacyRowCandidate struct {
 // migrateSequenceLedgerLocked transactionally backfills detection_sequence_states, bounded
 // detection_sequence_gaps ranges, and detection_status_watermarks once for pre-Slice-2 DBs.
 // It never infers missing sequences from aggregate drop counters and remains restart-safe.
+func (s *SQLiteStorage) migrateCompactSequenceIdentitiesTx(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(detection_sequence_identities)`)
+	if err != nil {
+		return fmt.Errorf("inspect detection_sequence_identities schema: %w", err)
+	}
+	cols := make(map[string]int, 5)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan detection_sequence_identities pragma: %w", err)
+		}
+		cols[name] = pk
+	}
+	_ = rows.Close()
+	if len(cols) == 0 {
+		return fmt.Errorf("detection_sequence_identities table is missing")
+	}
+
+	_, hasTenantCol := cols["tenant_id"]
+	if !hasTenantCol {
+		// Verify exact 4-column WITHOUT ROWID schema and composite PK order (device_id, stream_generation_id, seq_no).
+		if len(cols) != 4 || cols["device_id"] != 1 || cols["stream_generation_id"] != 2 || cols["seq_no"] != 3 || cols["source_event_id"] != 0 {
+			return fmt.Errorf("malformed detection_sequence_identities schema: unexpected columns/pk %v", cols)
+		}
+		var ddl string
+		if err := tx.QueryRowContext(ctx, `
+			SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'detection_sequence_identities'
+		`).Scan(&ddl); err != nil {
+			return fmt.Errorf("inspect detection_sequence_identities DDL: %w", err)
+		}
+		if !strings.Contains(strings.ToUpper(ddl), "WITHOUT ROWID") {
+			return fmt.Errorf("detection_sequence_identities is missing WITHOUT ROWID")
+		}
+		return nil
+	}
+
+	if len(cols) != 5 || cols["device_id"] == 0 || cols["stream_generation_id"] == 0 || cols["seq_no"] == 0 || cols["source_event_id"] != 0 {
+		return fmt.Errorf("malformed legacy detection_sequence_identities schema: unexpected columns %v", cols)
+	}
+
+	var invalidCount int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM detection_sequence_identities d
+		WHERE d.source_event_id = ''
+		   OR (
+			SELECT COUNT(*)
+			FROM detection_sequence_ranges r
+			WHERE r.device_id = d.device_id
+			  AND r.stream_generation_id = d.stream_generation_id
+			  AND r.start_seq <= d.seq_no
+			  AND r.end_seq >= d.seq_no
+			  AND r.tenant_id = d.tenant_id
+			  AND r.disposition = 'PENDING_SCAN'
+		) != 1
+	`).Scan(&invalidCount); err != nil {
+		return fmt.Errorf("validate detection_sequence_identities against ranges: %w", err)
+	}
+	if invalidCount > 0 {
+		return fmt.Errorf("cannot migrate detection_sequence_identities: %d rows lack unique matching range/tenant", invalidCount)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE detection_sequence_identities_new (
+			device_id TEXT NOT NULL CHECK (device_id != ''),
+			stream_generation_id TEXT NOT NULL CHECK (stream_generation_id != ''),
+			seq_no INTEGER NOT NULL CHECK (seq_no >= 1),
+			source_event_id TEXT NOT NULL CHECK (source_event_id != ''),
+			PRIMARY KEY (device_id, stream_generation_id, seq_no)
+		) WITHOUT ROWID
+	`); err != nil {
+		return fmt.Errorf("create detection_sequence_identities_new: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO detection_sequence_identities_new (device_id, stream_generation_id, seq_no, source_event_id)
+		SELECT device_id, stream_generation_id, seq_no, source_event_id
+		FROM detection_sequence_identities
+	`); err != nil {
+		return fmt.Errorf("copy detection_sequence_identities: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE detection_sequence_identities`); err != nil {
+		return fmt.Errorf("drop legacy detection_sequence_identities: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE detection_sequence_identities_new RENAME TO detection_sequence_identities`); err != nil {
+		return fmt.Errorf("rename detection_sequence_identities_new: %w", err)
+	}
+	return nil
+}
+
 func (s *SQLiteStorage) migrateSequenceLedgerLocked(ctx context.Context) error {
 	if s.db == nil {
 		return errors.New("DEGRADED_STORAGE: DB not initialized")
@@ -958,6 +1134,9 @@ func (s *SQLiteStorage) migrateSequenceLedgerLocked(ctx context.Context) error {
 		}
 	}
 
+	if err := s.migrateCompactSequenceIdentitiesTx(ctx, tx); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
