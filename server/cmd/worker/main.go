@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"redcyberfox/server/internal/config"
 	"redcyberfox/server/internal/db"
 	"redcyberfox/server/internal/queue"
@@ -19,15 +20,17 @@ func main() {
 
 	cfg := config.LoadConfig()
 
-	// 1. Initialize Valkey
+	// 1. Initialize Valkey (optional accelerator for scan-status stream; non-fatal for inbox polling)
 	ctxInit, cancelInit := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelInit()
 
 	rdb, err := config.InitValkey(ctxInit, cfg.ValkeyAddr)
 	if err != nil {
-		log.Fatalf("Valkey Init Error: %v", err)
+		log.Printf("WARN: Valkey Init Error (continuing with PostgreSQL durable inbox polling): %v", err)
+		rdb = nil
+	} else {
+		defer rdb.Close()
 	}
-	defer rdb.Close()
 
 	// 2. Initialize PostgreSQL
 	dbpool, err := config.InitDatabase(ctxInit, cfg.DatabaseURL)
@@ -45,10 +48,15 @@ func main() {
 		log.Fatalf("Repository Init Error: %v", err)
 	}
 
-	// 3. Initialize Consumers (telemetry events + optional async scan-status stream)
+	// 3. Initialize Authoritative Inbox Worker + optional scan-status stream consumer
 	hostname, _ := os.Hostname()
-	consumer := queue.NewConsumer(rdb, repo, "ot_events_stream", "worker_group", hostname)
-	statusConsumer := queue.NewScanStatusConsumer(rdb, repo, queue.DefaultScanStatusStream, queue.DefaultScanStatusConsumerGroup, hostname)
+	if hostname == "" {
+		hostname = "worker-default"
+	}
+	var statusConsumer *queue.ScanStatusConsumer
+	if rdb != nil {
+		statusConsumer = queue.NewScanStatusConsumer(rdb, repo, queue.DefaultScanStatusStream, queue.DefaultScanStatusConsumerGroup, hostname)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -59,42 +67,48 @@ func main() {
 
 	go func() {
 		<-quit
-		log.Println("Shutdown signal received, stopping consumers gracefully...")
-		cancel() // This tells both consumer loops to stop accepting new work and exit
+		log.Println("Shutdown signal received, stopping workers gracefully...")
+		cancel()
 	}()
 
-	// 4. Start processing both streams safely under graceful shutdown
-	if err := runConsumers(ctx, cancel, consumer, statusConsumer); err != nil {
-		rdb.Close()
+	// 4. Start authoritative PostgreSQL inbox worker + optional scan-status consumer
+	if err := runWorkers(ctx, cancel, dbpool, hostname, statusConsumer); err != nil {
+		if rdb != nil {
+			rdb.Close()
+		}
 		dbpool.Close()
-		log.Fatalf("Consumer encountered fatal error: %v", err)
+		log.Fatalf("Worker encountered fatal error: %v", err)
 	}
 
 	log.Println("Worker exited gracefully.")
 }
 
-func runConsumers(
+func runWorkers(
 	ctx context.Context,
 	cancel context.CancelFunc,
-	consumer *queue.Consumer,
+	dbpool *pgxpool.Pool,
+	workerID string,
 	statusConsumer *queue.ScanStatusConsumer,
 ) error {
 	var wg sync.WaitGroup
 	errCh := make(chan error, 2)
 
-	wg.Add(2)
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := consumer.Start(ctx); err != nil {
+		if err := RunInboxWorker(ctx, dbpool, workerID, 250*time.Millisecond); err != nil {
 			errCh <- err
 		}
 	}()
-	go func() {
-		defer wg.Done()
-		if err := statusConsumer.Start(ctx); err != nil {
-			errCh <- err
-		}
-	}()
+	if statusConsumer != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := statusConsumer.Start(ctx); err != nil {
+				errCh <- err
+			}
+		}()
+	}
 
 	go func() {
 		wg.Wait()
