@@ -1,0 +1,86 @@
+# Phase 5 — Isolated OT Simulation Lab (P5.0 Foundation)
+# Safety: All networks use `internal: true` so no container can route to external or production networks.
+
+networks:
+  ot_control_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24
+  ot_supervisory_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.20.0/24
+  ot_mgmt_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.30.0/24
+
+services:
+  plc-sim:
+    build:
+      context: ./plc
+    container_name: otsoc_lab_plc_sim
+    networks:
+      ot_control_net:
+        ipv4_address: 172.28.10.10
+      ot_supervisory_net:
+        ipv4_address: 172.28.20.10
+    restart: unless-stopped
+
+  hmi-sim:
+    build:
+      context: ./sim
+    container_name: otsoc_lab_hmi_sim
+    command: ["python3", "hmi_client.py"]
+    environment:
+      PLC_HOST: "172.28.20.10"
+      PLC_PORT: "5020"
+      POLL_INTERVAL: "2.0"
+    networks:
+      ot_supervisory_net:
+        ipv4_address: 172.28.20.20
+    depends_on:
+      plc-sim:
+        condition: service_healthy
+    restart: unless-stopped
+
+  scada-sim:
+    build:
+      context: ./sim
+    container_name: otsoc_lab_scada_sim
+    command: ["python3", "scada_client.py"]
+    environment:
+      PLC_HOST: "172.28.20.10"
+      PLC_PORT: "5020"
+      POLL_INTERVAL: "2.0"
+    networks:
+      ot_supervisory_net:
+        ipv4_address: 172.28.20.30
+    depends_on:
+      plc-sim:
+        condition: service_healthy
+    restart: unless-stopped
+
+  ews-sim:
+    build:
+      context: ./sim
+    container_name: otsoc_lab_ews_sim
+    command: ["python3", "ews_client.py"]
+    environment:
+      PLC_HOST: "172.28.10.10"
+      PLC_PORT: "5020"
+    networks:
+      ot_mgmt_net:
+        ipv4_address: 172.28.30.40
+      ot_control_net:
+        ipv4_address: 172.28.10.40
+    depends_on:
+      plc-sim:
+        condition: service_healthy
+    restart: unless-stopped
