@@ -201,26 +201,40 @@ func VerifyDatabaseIdentity(ctx context.Context, pool *pgxpool.Pool, expectedRol
 	if rolSuper || rolCreateDB || rolCreateRole || rolReplication || rolBypassRLS {
 		return fmt.Errorf("database identity %q has forbidden elevated privileges (super=%v createdb=%v createrole=%v replication=%v bypassrls=%v)", sessionUser, rolSuper, rolCreateDB, rolCreateRole, rolReplication, rolBypassRLS)
 	}
-	var hasDangerousPredefined bool
-	if err := pool.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM pg_roles
-			WHERE rolname IN (
-				'pg_read_all_data', 'pg_write_all_data',
-				'pg_read_all_settings', 'pg_read_all_stats',
-				'pg_stat_scan_tables', 'pg_monitor', 'pg_database_owner',
-				'pg_read_server_files', 'pg_write_server_files',
-				'pg_execute_server_program', 'pg_signal_backend',
-				'pg_checkpoint', 'pg_use_reserved_connections',
-				'pg_create_subscription'
-			)
-			AND pg_has_role(session_user, rolname, 'MEMBER')
-		)
-	`).Scan(&hasDangerousPredefined); err != nil {
-		return fmt.Errorf("verify predefined role membership: %w", err)
+	if expectedRole != "otsoc_api_role" && expectedRole != "otsoc_worker_role" {
+		return fmt.Errorf("unknown expected database role %q", expectedRole)
 	}
-	if hasDangerousPredefined {
-		return fmt.Errorf("database identity %q has forbidden predefined PostgreSQL role membership", sessionUser)
+	var unexpectedRoles []string
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(
+			array_agg(r.rolname::text ORDER BY r.rolname::text),
+			ARRAY[]::text[]
+		)
+		FROM pg_roles AS r
+		WHERE r.rolname::text <> session_user::text
+		  AND r.rolname::text <> $1::text
+		  AND pg_has_role(session_user, r.rolname::text, 'MEMBER')
+	`, expectedRole).Scan(&unexpectedRoles); err != nil {
+		return fmt.Errorf("verify role allowlist: %w", err)
+	}
+	if len(unexpectedRoles) > 0 {
+		return fmt.Errorf("database identity %q has unexpected role memberships: %v", sessionUser, unexpectedRoles)
+	}
+	var directInherit, directSet, directAdmin bool
+	err = pool.QueryRow(ctx, `
+		SELECT m.inherit_option, m.set_option, m.admin_option
+		FROM pg_auth_members m
+		JOIN pg_roles r ON r.oid = m.roleid
+		JOIN pg_roles u ON u.oid = m.member
+		WHERE u.rolname = session_user
+		  AND r.rolname = $1
+	`, expectedRole).Scan(&directInherit, &directSet, &directAdmin)
+	if err != nil {
+		return fmt.Errorf("verify direct %s membership options for %q: %w", expectedRole, sessionUser, err)
+	}
+	if !directInherit || directSet || directAdmin {
+		return fmt.Errorf("database identity %q direct %s membership must have INHERIT=true SET=false ADMIN=false (got inherit=%v set=%v admin=%v)",
+			sessionUser, expectedRole, directInherit, directSet, directAdmin)
 	}
 	switch expectedRole {
 	case "otsoc_api_role":

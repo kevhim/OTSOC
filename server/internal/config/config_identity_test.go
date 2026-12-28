@@ -43,9 +43,12 @@ func TestVerifyDatabaseIdentity_LivePostgres(t *testing.T) {
 	workerDSN := os.Getenv("TEST_WORKER_DATABASE_URL")
 	apiNonInheritDSN := os.Getenv("TEST_API_NONINHERIT_WORKER_DATABASE_URL")
 	workerNonInheritDSN := os.Getenv("TEST_WORKER_NONINHERIT_API_DATABASE_URL")
-	if apiDSN == "" || workerDSN == "" || apiNonInheritDSN == "" || workerNonInheritDSN == "" {
+	apiCustomDSN := os.Getenv("TEST_API_CUSTOM_ROLE_DATABASE_URL")
+	workerPredefDSN := os.Getenv("TEST_WORKER_PREDEFINED_ROLE_DATABASE_URL")
+	apiOwnerDSN := os.Getenv("TEST_API_DB_OWNER_DATABASE_URL")
+	if apiDSN == "" || workerDSN == "" || apiNonInheritDSN == "" || workerNonInheritDSN == "" || apiCustomDSN == "" || workerPredefDSN == "" || apiOwnerDSN == "" {
 		if os.Getenv("GATE07_CI") == "true" {
-			t.Fatal("GATE07_CI=true requires TEST_API_DATABASE_URL, TEST_WORKER_DATABASE_URL, TEST_API_NONINHERIT_WORKER_DATABASE_URL, and TEST_WORKER_NONINHERIT_API_DATABASE_URL")
+			t.Fatal("GATE07_CI=true requires all 7 GATE-07 live PostgreSQL DSNs")
 		}
 		t.Skip("GATE-07 live PostgreSQL DSNs not set")
 	}
@@ -101,5 +104,45 @@ func TestVerifyDatabaseIdentity_LivePostgres(t *testing.T) {
 	assertRoleMembership(t, workerNIPool, "otsoc_worker_noninherit_api", "otsoc_migrator_role", false, false)
 	if err := VerifyDatabaseIdentity(ctx, workerNIPool, "otsoc_worker_role", true); err == nil {
 		t.Fatal("expected worker identity with INHERIT FALSE api membership to be rejected")
+	}
+
+	// Test B/C: API login with direct + transitive custom role memberships (INHERIT FALSE, SET FALSE)
+	apiCustomPool, err := InitDatabase(ctx, apiCustomDSN)
+	if err != nil {
+		t.Fatalf("InitDatabase apiCustom: %v", err)
+	}
+	defer apiCustomPool.Close()
+	assertRoleMembership(t, apiCustomPool, "otsoc_api_custom_probe", "otsoc_api_role", true, true)
+	assertRoleMembership(t, apiCustomPool, "otsoc_api_custom_probe", "otsoc_custom_direct", false, true)
+	assertRoleMembership(t, apiCustomPool, "otsoc_api_custom_probe", "otsoc_custom_mid", false, true)
+	assertRoleMembership(t, apiCustomPool, "otsoc_api_custom_probe", "otsoc_custom_leaf", false, true)
+	assertRoleMembership(t, apiCustomPool, "otsoc_api_custom_probe", "pg_database_owner", false, false)
+	if err := VerifyDatabaseIdentity(ctx, apiCustomPool, "otsoc_api_role", true); err == nil {
+		t.Fatal("expected api identity with custom direct/transitive roles to be rejected")
+	}
+
+	// Test D: Worker login with pg_monitor (INHERIT FALSE, SET FALSE) -> transitive pg_read_all_stats
+	workerPredefPool, err := InitDatabase(ctx, workerPredefDSN)
+	if err != nil {
+		t.Fatalf("InitDatabase workerPredef: %v", err)
+	}
+	defer workerPredefPool.Close()
+	assertRoleMembership(t, workerPredefPool, "otsoc_worker_predef_probe", "otsoc_worker_role", true, true)
+	assertRoleMembership(t, workerPredefPool, "otsoc_worker_predef_probe", "pg_monitor", false, true)
+	assertRoleMembership(t, workerPredefPool, "otsoc_worker_predef_probe", "pg_read_all_stats", false, true)
+	if err := VerifyDatabaseIdentity(ctx, workerPredefPool, "otsoc_worker_role", true); err == nil {
+		t.Fatal("expected worker identity with pg_monitor membership to be rejected")
+	}
+
+	// Test E: API login owning disposable database (implicit pg_database_owner MEMBER=true)
+	apiOwnerPool, err := InitDatabase(ctx, apiOwnerDSN)
+	if err != nil {
+		t.Fatalf("InitDatabase apiOwner: %v", err)
+	}
+	defer apiOwnerPool.Close()
+	assertRoleMembership(t, apiOwnerPool, "otsoc_api_owner_probe", "otsoc_api_role", true, true)
+	assertRoleMembership(t, apiOwnerPool, "otsoc_api_owner_probe", "pg_database_owner", true, true)
+	if err := VerifyDatabaseIdentity(ctx, apiOwnerPool, "otsoc_api_role", true); err == nil {
+		t.Fatal("expected api identity owning database (implicit pg_database_owner) to be rejected")
 	}
 }
