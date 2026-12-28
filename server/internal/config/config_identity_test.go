@@ -20,6 +20,9 @@ func TestVerifyDatabaseIdentity_LivePostgres(t *testing.T) {
 	apiDSN := os.Getenv("TEST_API_DATABASE_URL")
 	workerDSN := os.Getenv("TEST_WORKER_DATABASE_URL")
 	if apiDSN == "" || workerDSN == "" {
+		if os.Getenv("GATE07_CI") == "true" {
+			t.Fatal("GATE07_CI=true requires TEST_API_DATABASE_URL and TEST_WORKER_DATABASE_URL")
+		}
 		t.Skip("TEST_API_DATABASE_URL and TEST_WORKER_DATABASE_URL not set")
 	}
 	ctx := context.Background()
