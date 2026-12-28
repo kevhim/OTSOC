@@ -33,7 +33,10 @@ func main() {
 	}
 
 	// 2. Initialize PostgreSQL
-	dbpool, err := config.InitDatabase(ctxInit, cfg.DatabaseURL)
+	if err := cfg.ValidateWorkerDatabaseConfig(); err != nil {
+		log.Fatalf("invalid worker database configuration: %v", err)
+	}
+	dbpool, err := config.InitDatabase(ctxInit, cfg.WorkerDatabaseURL)
 	if err != nil {
 		log.Fatalf("Database Init Error: %v", err)
 	}

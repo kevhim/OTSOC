@@ -24,15 +24,26 @@ type Config struct {
 	OIDCJWKSURL              string
 	ValkeyAddr               string
 	DatabaseURL              string
-	APIDatabaseURL           string
-	WorkerDatabaseURL        string
-	QuarantineEncryptionKey  string
+	APIDatabaseURL                 string
+	WorkerDatabaseURL              string
+	DatabaseRoleSeparationRequired bool
+	QuarantineEncryptionKey        string
 	RequireQuarantineEncrypt bool
 }
 
 func LoadConfig() Config {
 	reqEnc := strings.EqualFold(strings.TrimSpace(os.Getenv("QUARANTINE_REQUIRE_ENCRYPTION")), "true") ||
 		strings.TrimSpace(os.Getenv("QUARANTINE_REQUIRE_ENCRYPTION")) == "1"
+
+	roleSepReq := strings.EqualFold(strings.TrimSpace(os.Getenv("DATABASE_ROLE_SEPARATION_REQUIRED")), "true") ||
+		strings.TrimSpace(os.Getenv("DATABASE_ROLE_SEPARATION_REQUIRED")) == "1"
+
+	apiDB := strings.TrimSpace(os.Getenv("API_DATABASE_URL"))
+	workerDB := strings.TrimSpace(os.Getenv("WORKER_DATABASE_URL"))
+	if !roleSepReq {
+		apiDB = firstNonEmpty(apiDB, os.Getenv("DATABASE_URL"))
+		workerDB = firstNonEmpty(workerDB, os.Getenv("DATABASE_URL"))
+	}
 
 	cfg := Config{
 		APIAddr:                  os.Getenv("API_ADDR"),
@@ -44,9 +55,10 @@ func LoadConfig() Config {
 		OIDCIssuer:               os.Getenv("API_OIDC_ISSUER"),
 		OIDCAudience:             os.Getenv("API_OIDC_AUDIENCE"),
 		OIDCJWKSURL:              os.Getenv("API_OIDC_JWKS_URL"),
-		ValkeyAddr:               os.Getenv("VALKEY_ADDR"),
-		APIDatabaseURL:           firstNonEmpty(os.Getenv("API_DATABASE_URL"), os.Getenv("DATABASE_URL")),
-		WorkerDatabaseURL:        firstNonEmpty(os.Getenv("WORKER_DATABASE_URL"), os.Getenv("DATABASE_URL")),
+		ValkeyAddr:                     os.Getenv("VALKEY_ADDR"),
+		APIDatabaseURL:                 apiDB,
+		WorkerDatabaseURL:              workerDB,
+		DatabaseRoleSeparationRequired: roleSepReq,
 		DatabaseURL:              os.Getenv("DATABASE_URL"),
 		QuarantineEncryptionKey:  strings.TrimSpace(os.Getenv("QUARANTINE_ENCRYPTION_KEY")),
 		RequireQuarantineEncrypt: reqEnc,
@@ -121,4 +133,32 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// ValidateAPIDatabaseConfig enforces API_DATABASE_URL when DATABASE_ROLE_SEPARATION_REQUIRED=true.
+func (c Config) ValidateAPIDatabaseConfig() error {
+	if strings.TrimSpace(c.APIDatabaseURL) == "" {
+		if c.DatabaseRoleSeparationRequired {
+			return fmt.Errorf("API_DATABASE_URL is required when DATABASE_ROLE_SEPARATION_REQUIRED=true")
+		}
+		return fmt.Errorf("API_DATABASE_URL or DATABASE_URL must be configured")
+	}
+	if c.DatabaseRoleSeparationRequired && strings.TrimSpace(c.WorkerDatabaseURL) != "" && c.APIDatabaseURL == c.WorkerDatabaseURL {
+		return fmt.Errorf("API_DATABASE_URL must not match WORKER_DATABASE_URL when DATABASE_ROLE_SEPARATION_REQUIRED=true")
+	}
+	return nil
+}
+
+// ValidateWorkerDatabaseConfig enforces WORKER_DATABASE_URL when DATABASE_ROLE_SEPARATION_REQUIRED=true.
+func (c Config) ValidateWorkerDatabaseConfig() error {
+	if strings.TrimSpace(c.WorkerDatabaseURL) == "" {
+		if c.DatabaseRoleSeparationRequired {
+			return fmt.Errorf("WORKER_DATABASE_URL is required when DATABASE_ROLE_SEPARATION_REQUIRED=true")
+		}
+		return fmt.Errorf("WORKER_DATABASE_URL or DATABASE_URL must be configured")
+	}
+	if c.DatabaseRoleSeparationRequired && strings.TrimSpace(c.APIDatabaseURL) != "" && c.APIDatabaseURL == c.WorkerDatabaseURL {
+		return fmt.Errorf("WORKER_DATABASE_URL must not match API_DATABASE_URL when DATABASE_ROLE_SEPARATION_REQUIRED=true")
+	}
+	return nil
 }
