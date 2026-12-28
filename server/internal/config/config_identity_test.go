@@ -28,6 +28,29 @@ func assertRoleMembership(t *testing.T, pool *pgxpool.Pool, expectedUser, target
 	}
 }
 
+func assertDirectMembershipOptions(t *testing.T, pool *pgxpool.Pool, expectedUser, grantedRole, memberRole string, wantInherit, wantSet, wantAdmin bool) {
+	t.Helper()
+	var sessionUser string
+	var gotInherit, gotSet, gotAdmin bool
+	err := pool.QueryRow(context.Background(), `
+		SELECT session_user::text, m.inherit_option, m.set_option, m.admin_option
+		FROM pg_auth_members m
+		JOIN pg_roles r ON r.oid = m.roleid
+		JOIN pg_roles u ON u.oid = m.member
+		WHERE r.rolname = $1 AND u.rolname = $2
+	`, grantedRole, memberRole).Scan(&sessionUser, &gotInherit, &gotSet, &gotAdmin)
+	if err != nil {
+		t.Fatalf("query pg_auth_members (%s -> %s): %v", memberRole, grantedRole, err)
+	}
+	if sessionUser != expectedUser {
+		t.Fatalf("expected session_user=%q, got %q", expectedUser, sessionUser)
+	}
+	if gotInherit != wantInherit || gotSet != wantSet || gotAdmin != wantAdmin {
+		t.Fatalf("direct membership %s -> %s: got INHERIT=%v SET=%v ADMIN=%v, want INHERIT=%v SET=%v ADMIN=%v",
+			memberRole, grantedRole, gotInherit, gotSet, gotAdmin, wantInherit, wantSet, wantAdmin)
+	}
+}
+
 func TestVerifyDatabaseIdentity_DisabledAndNilPool(t *testing.T) {
 	ctx := context.Background()
 	if err := VerifyDatabaseIdentity(ctx, nil, "otsoc_api_role", false); err != nil {
@@ -46,9 +69,12 @@ func TestVerifyDatabaseIdentity_LivePostgres(t *testing.T) {
 	apiCustomDSN := os.Getenv("TEST_API_CUSTOM_ROLE_DATABASE_URL")
 	workerPredefDSN := os.Getenv("TEST_WORKER_PREDEFINED_ROLE_DATABASE_URL")
 	apiOwnerDSN := os.Getenv("TEST_API_DB_OWNER_DATABASE_URL")
-	if apiDSN == "" || workerDSN == "" || apiNonInheritDSN == "" || workerNonInheritDSN == "" || apiCustomDSN == "" || workerPredefDSN == "" || apiOwnerDSN == "" {
+	apiSetTrueDSN := os.Getenv("TEST_API_SET_TRUE_DATABASE_URL")
+	apiAdminTrueDSN := os.Getenv("TEST_API_ADMIN_TRUE_DATABASE_URL")
+	apiNoInheritDSN := os.Getenv("TEST_API_NOINHERIT_DATABASE_URL")
+	if apiDSN == "" || workerDSN == "" || apiNonInheritDSN == "" || workerNonInheritDSN == "" || apiCustomDSN == "" || workerPredefDSN == "" || apiOwnerDSN == "" || apiSetTrueDSN == "" || apiAdminTrueDSN == "" || apiNoInheritDSN == "" {
 		if os.Getenv("GATE07_CI") == "true" {
-			t.Fatal("GATE07_CI=true requires all 7 GATE-07 live PostgreSQL DSNs")
+			t.Fatal("GATE07_CI=true requires all 10 GATE-07 live PostgreSQL DSNs")
 		}
 		t.Skip("GATE-07 live PostgreSQL DSNs not set")
 	}
@@ -144,5 +170,26 @@ func TestVerifyDatabaseIdentity_LivePostgres(t *testing.T) {
 	assertRoleMembership(t, apiOwnerPool, "otsoc_api_owner_probe", "pg_database_owner", true, true)
 	if err := VerifyDatabaseIdentity(ctx, apiOwnerPool, "otsoc_api_role", true); err == nil {
 		t.Fatal("expected api identity owning database (implicit pg_database_owner) to be rejected")
+	}
+
+	// Expected-role invalid-option negative tests (SET TRUE, ADMIN TRUE, INHERIT FALSE)
+	for _, tc := range []struct {
+		name, dsn, user  string
+		wInh, wSet, wAdm bool
+	}{
+		{"set_true", apiSetTrueDSN, "otsoc_api_set_true", true, true, false},
+		{"admin_true", apiAdminTrueDSN, "otsoc_api_admin_true", true, false, true},
+		{"inherit_false", apiNoInheritDSN, "otsoc_api_noinherit", false, false, false},
+	} {
+		p, err := InitDatabase(ctx, tc.dsn)
+		if err != nil {
+			t.Fatalf("InitDatabase %s: %v", tc.name, err)
+		}
+		assertDirectMembershipOptions(t, p, tc.user, "otsoc_api_role", tc.user, tc.wInh, tc.wSet, tc.wAdm)
+		if err := VerifyDatabaseIdentity(ctx, p, "otsoc_api_role", true); err == nil {
+			p.Close()
+			t.Fatalf("expected %s identity to be rejected", tc.name)
+		}
+		p.Close()
 	}
 }

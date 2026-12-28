@@ -139,6 +139,12 @@ jobs:
             GRANT pg_monitor TO otsoc_worker_predef_probe WITH INHERIT FALSE, SET FALSE, ADMIN FALSE;
             IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otsoc_api_owner_probe') THEN CREATE USER otsoc_api_owner_probe WITH PASSWORD 'ci_api_own_pass'; END IF;
             GRANT otsoc_api_role TO otsoc_api_owner_probe WITH INHERIT TRUE, SET FALSE, ADMIN FALSE;
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otsoc_api_set_true') THEN CREATE USER otsoc_api_set_true WITH PASSWORD 'ci_api_set_pass'; END IF;
+            GRANT otsoc_api_role TO otsoc_api_set_true WITH INHERIT TRUE, SET TRUE, ADMIN FALSE;
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otsoc_api_admin_true') THEN CREATE USER otsoc_api_admin_true WITH PASSWORD 'ci_api_adm_pass'; END IF;
+            GRANT otsoc_api_role TO otsoc_api_admin_true WITH INHERIT TRUE, SET FALSE, ADMIN TRUE;
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otsoc_api_noinherit') THEN CREATE USER otsoc_api_noinherit WITH PASSWORD 'ci_api_noinh_pass'; END IF;
+            GRANT otsoc_api_role TO otsoc_api_noinherit WITH INHERIT FALSE, SET FALSE, ADMIN FALSE;
           END \$\$;"
           psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS otsoc_gate07_owner_probe;"
           psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE otsoc_gate07_owner_probe OWNER otsoc_api_owner_probe;"
@@ -149,6 +155,9 @@ jobs:
           export TEST_API_CUSTOM_ROLE_DATABASE_URL="postgres://otsoc_api_custom_probe:ci_api_cust_pass@localhost:5433/redcyberfox?sslmode=disable"
           export TEST_WORKER_PREDEFINED_ROLE_DATABASE_URL="postgres://otsoc_worker_predef_probe:ci_worker_pre_pass@localhost:5433/redcyberfox?sslmode=disable"
           export TEST_API_DB_OWNER_DATABASE_URL="postgres://otsoc_api_owner_probe:ci_api_own_pass@localhost:5433/otsoc_gate07_owner_probe?sslmode=disable"
+          export TEST_API_SET_TRUE_DATABASE_URL="postgres://otsoc_api_set_true:ci_api_set_pass@localhost:5433/redcyberfox?sslmode=disable"
+          export TEST_API_ADMIN_TRUE_DATABASE_URL="postgres://otsoc_api_admin_true:ci_api_adm_pass@localhost:5433/redcyberfox?sslmode=disable"
+          export TEST_API_NOINHERIT_DATABASE_URL="postgres://otsoc_api_noinherit:ci_api_noinh_pass@localhost:5433/redcyberfox?sslmode=disable"
           export GATE07_CI=true
           go test -v -count=1 ./server/internal/config/... -run TestVerifyDatabaseIdentity
 
