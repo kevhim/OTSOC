@@ -110,6 +110,17 @@ jobs:
               -f "$f"
           done
 
+      - name: GATE-07 Least-Privilege Identity Qualification
+        env:
+          ADMIN_DATABASE_URL: "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable"
+        run: |
+          psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f deployments/postgres/001_least_privilege_roles.sql
+          psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otsoc_api_login') THEN CREATE USER otsoc_api_login WITH PASSWORD 'ci_api_pass' IN ROLE otsoc_api_role; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otsoc_worker_login') THEN CREATE USER otsoc_worker_login WITH PASSWORD 'ci_worker_pass' IN ROLE otsoc_worker_role; END IF; END \$\$;"
+          export TEST_API_DATABASE_URL="postgres://otsoc_api_login:ci_api_pass@localhost:5433/redcyberfox?sslmode=disable"
+          export TEST_WORKER_DATABASE_URL="postgres://otsoc_worker_login:ci_worker_pass@localhost:5433/redcyberfox?sslmode=disable"
+          export GATE07_CI=true
+          go test -v -count=1 ./server/internal/config/... -run TestVerifyDatabaseIdentity
+
       - name: Go Test (Full Suite)
         run: go test -p 1 -count=1 -v ./...
         env:
