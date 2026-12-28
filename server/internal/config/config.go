@@ -162,3 +162,46 @@ func (c Config) ValidateWorkerDatabaseConfig() error {
 	}
 	return nil
 }
+
+// VerifyDatabaseIdentity verifies the live PostgreSQL session_user role membership and
+// non-privileged attributes when DATABASE_ROLE_SEPARATION_REQUIRED=true.
+func VerifyDatabaseIdentity(ctx context.Context, pool *pgxpool.Pool, expectedRole string, required bool) error {
+	if !required || pool == nil {
+		return nil
+	}
+	var sessionUser, currentUser string
+	var rolSuper, rolCreateDB, rolCreateRole bool
+	var isAPI, isWorker, isMigrator bool
+	err := pool.QueryRow(ctx, `
+		SELECT
+			session_user,
+			current_user,
+			rolsuper,
+			rolcreatedb,
+			rolcreaterole,
+			pg_has_role(session_user, 'otsoc_api_role', 'MEMBER'),
+			pg_has_role(session_user, 'otsoc_worker_role', 'MEMBER'),
+			pg_has_role(session_user, 'otsoc_migrator_role', 'MEMBER')
+		FROM pg_roles
+		WHERE rolname = session_user
+	`).Scan(&sessionUser, &currentUser, &rolSuper, &rolCreateDB, &rolCreateRole, &isAPI, &isWorker, &isMigrator)
+	if err != nil {
+		return fmt.Errorf("verify database identity: %w", err)
+	}
+	if rolSuper || rolCreateDB || rolCreateRole {
+		return fmt.Errorf("database identity %q has forbidden elevated privileges (super=%v createdb=%v createrole=%v)", sessionUser, rolSuper, rolCreateDB, rolCreateRole)
+	}
+	switch expectedRole {
+	case "otsoc_api_role":
+		if !isAPI || isWorker || isMigrator {
+			return fmt.Errorf("database identity %q must be member of otsoc_api_role only (api=%v worker=%v migrator=%v)", sessionUser, isAPI, isWorker, isMigrator)
+		}
+	case "otsoc_worker_role":
+		if !isWorker || isAPI || isMigrator {
+			return fmt.Errorf("database identity %q must be member of otsoc_worker_role only (api=%v worker=%v migrator=%v)", sessionUser, isAPI, isWorker, isMigrator)
+		}
+	default:
+		return fmt.Errorf("unknown expected database role %q", expectedRole)
+	}
+	return nil
+}
