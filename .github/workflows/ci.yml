@@ -90,8 +90,28 @@ jobs:
           go vet ./...
           go vet -tags=yara_x ./...
 
+      - name: Apply DB Migrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          shopt -s nullglob
+
+          migration_files=(server/migrations/*.sql)
+
+          if ((${#migration_files[@]} == 0)); then
+            echo "No migration files found" >&2
+            exit 1
+          fi
+
+          for f in "${migration_files[@]}"; do
+            psql -v ON_ERROR_STOP=1 \
+              "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable" \
+              -f "$f"
+          done
+
       - name: Go Test (Full Suite)
-        run: go test -count=1 -v ./...
+        run: go test -p 1 -count=1 -v ./...
         env:
           DATABASE_URL: "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable"
           VALKEY_ADDR: "localhost:6379"
@@ -175,35 +195,119 @@ jobs:
           DATABASE_URL: "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable"
           VALKEY_ADDR: "localhost:6379"
 
-      - name: Apply DB Migrations
-        run: |
-          for f in server/migrations/*.sql; do
-            psql "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable" -f "$f"
-          done
-
       - name: Start API & Worker for E2E
+        shell: bash
         run: |
+          set -euo pipefail
+          e2e_tmp="${RUNNER_TEMP:-/tmp}/otsoc-e2e"
+          rm -rf "$e2e_tmp"
+          mkdir -p "$e2e_tmp"
+          chmod 700 "$e2e_tmp"
+
+          # Generate ephemeral CA, API server cert (DNS:localhost), and Agent client cert (SPIFFE URI SAN)
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -keyout "$e2e_tmp/ca.key" -out "$e2e_tmp/ca.crt" \
+            -subj "/CN=OTSOC-E2E-CA" 2>/dev/null
+
+          cat > "$e2e_tmp/api.ext" <<'EOF'
+          basicConstraints=CA:FALSE
+          keyUsage=digitalSignature,keyEncipherment
+          extendedKeyUsage=serverAuth
+          subjectAltName=DNS:localhost,IP:127.0.0.1
+          EOF
+          openssl req -newkey rsa:2048 -nodes \
+            -keyout "$e2e_tmp/api.key" -out "$e2e_tmp/api.csr" \
+            -subj "/CN=localhost" 2>/dev/null
+          openssl x509 -req -in "$e2e_tmp/api.csr" -CA "$e2e_tmp/ca.crt" -CAkey "$e2e_tmp/ca.key" -CAcreateserial \
+            -out "$e2e_tmp/api.crt" -days 1 -extfile "$e2e_tmp/api.ext" 2>/dev/null
+
+          cat > "$e2e_tmp/agent.ext" <<'EOF'
+          basicConstraints=CA:FALSE
+          keyUsage=digitalSignature
+          extendedKeyUsage=clientAuth
+          subjectAltName=URI:spiffe://redcyberfox/agent/e2e-agent
+          EOF
+          openssl req -newkey rsa:2048 -nodes \
+            -keyout "$e2e_tmp/agent.key" -out "$e2e_tmp/agent.csr" \
+            -subj "/CN=e2e-agent" 2>/dev/null
+          openssl x509 -req -in "$e2e_tmp/agent.csr" -CA "$e2e_tmp/ca.crt" -CAkey "$e2e_tmp/ca.key" -CAcreateserial \
+            -out "$e2e_tmp/agent.crt" -days 1 -extfile "$e2e_tmp/agent.ext" 2>/dev/null
+
+          agent_fp=$(openssl x509 -in "$e2e_tmp/agent.crt" -outform DER | sha256sum | awk '{print $1}')
+          agent_serial=$(openssl x509 -in "$e2e_tmp/agent.crt" -noout -serial | cut -d= -f2)
+
+          psql -v ON_ERROR_STOP=1 "$DATABASE_URL" <<SQL
+          INSERT INTO agents (agent_id, tenant_id, status)
+          VALUES ('e2e-agent', 'e2e-tenant', 'ACTIVE')
+          ON CONFLICT (agent_id) DO UPDATE SET tenant_id = EXCLUDED.tenant_id, status = 'ACTIVE';
+
+          INSERT INTO agent_certificates (agent_id, sha256_fingerprint, issuer_dn, serial_number, not_before, not_after, status)
+          VALUES ('e2e-agent', '$agent_fp', 'CN=OTSOC-E2E-CA', '$agent_serial', NOW() - INTERVAL '1 hour', NOW() + INTERVAL '24 hours', 'ACTIVE')
+          ON CONFLICT (sha256_fingerprint) DO UPDATE SET agent_id = EXCLUDED.agent_id, status = 'ACTIVE';
+
+          INSERT INTO operators (operator_id, status, role, is_global_admin)
+          VALUES ('e2e-operator', 'ACTIVE', 'VIEWER', FALSE)
+          ON CONFLICT (operator_id) DO UPDATE SET status = 'ACTIVE', role = 'VIEWER';
+
+          INSERT INTO operator_identities (operator_id, issuer, subject)
+          VALUES ('e2e-operator', 'https://e2e-oidc.local', 'e2e-operator-subject')
+          ON CONFLICT (issuer, subject) DO UPDATE SET operator_id = EXCLUDED.operator_id;
+
+          INSERT INTO operator_tenants (operator_id, tenant_id)
+          VALUES ('e2e-operator', 'e2e-tenant')
+          ON CONFLICT (operator_id, tenant_id) DO NOTHING;
+          SQL
+
           go build -o api.exe ./server/cmd/api
           go build -o worker.exe ./server/cmd/worker
-          ./api.exe &
-          ./worker.exe &
-          
-          # Bounded readiness loop for API
-          timeout=10
+
+          API_ADDR="127.0.0.1:8081" \
+          API_HEALTH_ADDR="127.0.0.1:8082" \
+          API_TLS_CERT_FILE="$e2e_tmp/api.crt" \
+          API_TLS_KEY_FILE="$e2e_tmp/api.key" \
+          API_TLS_CLIENT_CA_FILE="$e2e_tmp/ca.crt" \
+          API_OIDC_ISSUER="https://e2e-oidc.local" \
+          API_OIDC_AUDIENCE="redcyberfox-api" \
+          API_OIDC_JWKS_URL="http://127.0.0.1:18089/jwks.json" \
+          ./api.exe > "$e2e_tmp/api.log" 2>&1 &
+          api_pid=$!
+
+          ./worker.exe > "$e2e_tmp/worker.log" 2>&1 &
+          worker_pid=$!
+
+          # Bounded readiness loop against dedicated health listener
+          timeout=15
+          ready=0
           for i in $(seq 1 $timeout); do
-            # We just need to get any HTTP response that isn't connection refused to prove it's up.
-            # The API returns 400 for 'test' tenant because of invalid format, but that's a valid HTTP response from the API.
-            # Let's use 400 or 200 as success.
-            code=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8081/v1/events?tenant_id=test || echo "000")
-            if [ "$code" = "200" ] || [ "$code" = "400" ]; then
-              echo "API is ready (HTTP $code)"
-              exit 0
+            if ! kill -0 "$api_pid" 2>/dev/null || ! kill -0 "$worker_pid" 2>/dev/null; then
+              echo "API or Worker process exited prematurely" >&2
+              tail -n 50 "$e2e_tmp/api.log" "$e2e_tmp/worker.log" >&2 || true
+              exit 1
             fi
-            echo "Waiting for API... ($i/$timeout)"
+            code=$(curl -s -o "$e2e_tmp/health.json" -w "%{http_code}" http://127.0.0.1:8082/health || echo "000")
+            if [ "$code" = "200" ] && [ -s "$e2e_tmp/health.json" ]; then
+              echo "API is ready (HTTP $code)"
+              ready=1
+              break
+            fi
+            echo "Waiting for API health... ($i/$timeout)"
             sleep 1
           done
-          echo "API failed to start within $timeout seconds"
-          exit 1
+
+          if [ "$ready" -ne 1 ]; then
+            echo "API failed to become ready within $timeout seconds" >&2
+            tail -n 50 "$e2e_tmp/api.log" "$e2e_tmp/worker.log" >&2 || true
+            exit 1
+          fi
+
+          {
+            echo "E2E_TLS_CA_FILE=$e2e_tmp/ca.crt"
+            echo "E2E_TLS_CERT_FILE=$e2e_tmp/agent.crt"
+            echo "E2E_TLS_KEY_FILE=$e2e_tmp/agent.key"
+            echo "E2E_OIDC_ISSUER=https://e2e-oidc.local"
+            echo "E2E_OIDC_AUDIENCE=redcyberfox-api"
+            echo "E2E_JWKS_ADDR=127.0.0.1:18089"
+          } >> "$GITHUB_ENV"
         env:
           DATABASE_URL: "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable"
           VALKEY_ADDR: "localhost:6379"

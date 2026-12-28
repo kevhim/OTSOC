@@ -29,27 +29,29 @@ import (
 // ProdRateBenchConfig configures a controlled production-pipeline rate benchmark against real
 // SQLiteStorage (with SQLiteGroupWriter either disabled or enabled).
 type ProdRateBenchConfig struct {
-	GroupWriterEnabled      bool
-	TargetEPS               float64
-	Duration                time.Duration
-	WorkDir                 string
-	PositiveFindingEveryN   uint64
-	ForwardScanStatuses     bool
-	QuotaBytes              int64
-	ReceiverMode            ReceiverMode
-	AsyncCommitDelay        time.Duration
-	OutageAfter             time.Duration
-	OutageDuration          time.Duration
-	DrainTimeout            time.Duration
-	SkipDetection           bool
-	SkipForwarder           bool
-	DeferRemoval            bool
-	PrepopulateRemoveOnly   bool
-	PageSize                int
-	PreCloseSnapshotDir     string
-	GroupWriterLinger       time.Duration
-	GroupWriterMaxAccumWait time.Duration
-	ExperimentalV2Ranges    bool
+	GroupWriterEnabled               bool
+	TargetEPS                        float64
+	Duration                         time.Duration
+	WorkDir                          string
+	PositiveFindingEveryN            uint64
+	ForwardScanStatuses              bool
+	QuotaBytes                       int64
+	ReceiverMode                     ReceiverMode
+	AsyncCommitDelay                 time.Duration
+	OutageAfter                      time.Duration
+	OutageDuration                   time.Duration
+	DrainTimeout                     time.Duration
+	SkipDetection                    bool
+	SkipForwarder                    bool
+	DeferRemoval                     bool
+	PrepopulateRemoveOnly            bool
+	PageSize                         int
+	PreCloseSnapshotDir              string
+	GroupWriterLinger                time.Duration
+	GroupWriterMaxAccumWait          time.Duration
+	ExperimentalV2Ranges             bool
+	ExperimentalCompactSeqRanges     bool
+	ExperimentalGroupScanRangeWrites bool
 }
 
 // ProdRateBenchResult captures throughput, CPU, memory, write I/O (SI KB/s & KiB/s), SQLite
@@ -368,6 +370,17 @@ func RunProductionRateBenchmark(ctx context.Context, cfg ProdRateBenchConfig) (*
 		fwd.SetExperimentalV2Ranges(true)
 		fmt.Fprintf(os.Stderr, "EXPERIMENTAL: Candidate B (detection_scan_ranges) + v2 range forwarder enabled\n")
 	}
+	if cfg.ExperimentalCompactSeqRanges {
+		db.SetExperimentalCompactSeqRanges(true)
+		fmt.Fprintf(os.Stderr, "EXPERIMENTAL: Compact sequence-range persistence enabled\n")
+	}
+	if cfg.ExperimentalGroupScanRangeWrites {
+		if !cfg.ExperimentalCompactSeqRanges {
+			return nil, fmt.Errorf("experimental-group-scan-range-writes requires experimental-compact-seq-ranges")
+		}
+		db.SetExperimentalGroupScanRangeWrites(true)
+		fmt.Fprintf(os.Stderr, "EXPERIMENTAL: Group-writer scan-range routing enabled\n")
+	}
 	if !cfg.SkipForwarder {
 		if err := fwd.Start(runCtx); err != nil {
 			return nil, fmt.Errorf("start forwarder: %w", err)
@@ -595,8 +608,11 @@ afterGen:
 		}
 	}
 	var rangeRows, rangeCoveredSeqs int64
+	var v2PendingRanges int
 	if cfg.ExperimentalV2Ranges {
 		rangeRows, rangeCoveredSeqs, _ = db.InspectExperimentalScanRangeCoverage(ctx)
+		pr, _ := db.GetPendingScanRanges(ctx, 1)
+		v2PendingRanges = len(pr)
 		v2Diag := detEngine.V2DiagnosticsSnapshot()
 		fmt.Fprintf(os.Stderr, "EXPERIMENTAL V2 COVERAGE: range_rows=%d covered_seqs=%d singleClean=%d batchClean=%d singleFinding=%d batchFinding=%d singleErr=%d batchErr=%d rangeFallback=%d\n",
 			rangeRows, rangeCoveredSeqs, v2Diag.SingleClean, v2Diag.BatchClean, v2Diag.SingleFinding, v2Diag.BatchFinding, v2Diag.SingleError, v2Diag.BatchError, v2Diag.RangeFallback)
@@ -677,6 +693,9 @@ afterGen:
 	}
 
 	statusesCommittedAndAcked := counters != nil && counters.ScanStatusAckedRowsCount == int64(ingAcc.CommittedTotal)
+	if cfg.ExperimentalV2Ranges {
+		statusesCommittedAndAcked = counters != nil && counters.ScanStatusAckedRowsCount == counters.ScanStatusRowsCount && v2PendingRanges == 0
+	}
 	statusAckRequirement := true
 	if rcfg.ExpectsEventualStatusAck() && !cfg.SkipDetection && !cfg.SkipForwarder {
 		statusAckRequirement = statusesCommittedAndAcked

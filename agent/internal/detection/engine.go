@@ -535,7 +535,9 @@ func (e *Engine) EvaluateBatch(ctx context.Context, evs []*events.CanonicalEvent
 						cleanEvs[i] = entries[idx].ev
 					}
 					for _, r := range coalesceCleanRanges(cleanEvs) {
-						_ = rs.StoreScanRange(ctx, r.tenantID, r.deviceID, r.genID, r.startSeq, r.endSeq)
+						if err := rs.StoreScanRange(ctx, r.tenantID, r.deviceID, r.genID, r.startSeq, r.endSeq); err != nil {
+							e.v2RangeFallback.Add(1)
+						}
 					}
 				}
 			}
@@ -613,7 +615,7 @@ func (e *Engine) EvaluateBatch(ctx context.Context, evs []*events.CanonicalEvent
 			}
 			if i < len(stErrs) && stErrs[i] != nil {
 				err := stErrs[i]
-				if strings.Contains(err.Error(), errSkippedStatusFromStorage.Error()) {
+				if strings.Contains(err.Error(), errSkippedStatusFromStorage.Error()) || strings.Contains(err.Error(), "unknown sequence") {
 					if ent.ev.Metadata != nil {
 						ent.ev.Metadata["detection_status"] = string(ent.res.Status)
 					}

@@ -16,7 +16,10 @@ type Instance struct {
 	ParentPID      *int
 	ExecutablePath *string
 	// CommandLine contains a JSON-encoded array of the NUL-separated argv strings.
-	CommandLine *string
+	CommandLine              *string
+	CommandLineRedacted      bool
+	CommandLineTruncated     bool
+	CommandLineOriginalBytes int
 	// User contains the resolved username when lookup succeeds, otherwise the numeric UID string.
 	User *string
 }

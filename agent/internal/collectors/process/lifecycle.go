@@ -187,6 +187,13 @@ func (le *LifecycleEngine) emit(ctx context.Context, inst *Instance, action stri
 	}
 	if inst.CommandLine != nil {
 		metadata["command_line"] = *inst.CommandLine
+		if inst.CommandLineRedacted {
+			metadata["command_line_redacted"] = true
+		}
+		if inst.CommandLineTruncated {
+			metadata["command_line_truncated"] = true
+			metadata["command_line_original_bytes"] = inst.CommandLineOriginalBytes
+		}
 	}
 	if inst.User != nil {
 		metadata["user"] = *inst.User

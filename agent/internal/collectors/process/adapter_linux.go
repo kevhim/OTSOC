@@ -160,8 +160,13 @@ func (a *linuxAdapter) parseProcess(pid int) *Instance {
 				strArgs[i] = string(arg)
 			}
 
-			// Lossless JSON encoding
-			if b, err := json.Marshal(strArgs); err == nil {
+			sanitizedArgs, redacted, truncated, origBytes := SanitizeCommandLineArgs(strArgs)
+			inst.CommandLineRedacted = redacted
+			inst.CommandLineTruncated = truncated
+			inst.CommandLineOriginalBytes = origBytes
+
+			// Lossless JSON encoding of sanitized/bounded args
+			if b, err := json.Marshal(sanitizedArgs); err == nil {
 				s := string(b)
 				inst.CommandLine = &s
 			}

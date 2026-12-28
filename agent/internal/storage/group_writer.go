@@ -33,6 +33,7 @@ const (
 	opMarkScanStatusPermanentFailure
 	opRecoverScanStatuses
 	opMoveToDLQ
+	opCustomTx
 	opMarkEventFailed
 	opRecordExternalLoss
 	opRecordSidecarLoss
@@ -103,11 +104,14 @@ type writeOp struct {
 	statusIDs    []string
 
 	// opMoveToDLQ
-	dlqEventID       string
-	dlqDeviceID      string
-	dlqStreamGenID   string
-	dlqSeqNo         int64
-	dlqPayload       string
+	dlqEventID     string
+	dlqDeviceID    string
+	dlqStreamGenID string
+	dlqSeqNo       int64
+	dlqPayload     string
+
+	// opCustomTx
+	customFn         func(context.Context, *sql.Conn) error
 	dlqFailureType   string
 	dlqFailureReason string
 	dlqSignalSource  string
@@ -185,6 +189,12 @@ type tenantStatusKey struct {
 	statusID string
 }
 
+type seqBarrierKey struct {
+	deviceID    string
+	streamGenID string
+	seqNo       int64
+}
+
 // SQLiteGroupWriter serializes production SQLite mutations through a bounded coalescing
 // mailbox onto one dedicated SQLite connection using Strategy C group commits with per-op
 // SAVEPOINT isolation and owner-approved Decisions A-H.
@@ -194,6 +204,9 @@ type SQLiteGroupWriter struct {
 
 	conn  *sql.Conn
 	stmts writerPreparedStmts
+
+	pendingSeqMu       sync.Mutex
+	pendingSeqBarriers map[seqBarrierKey]chan struct{}
 
 	submitMu        sync.RWMutex
 	closing         atomic.Bool
@@ -207,12 +220,14 @@ type SQLiteGroupWriter struct {
 	ch              chan *writeOp
 
 	// Owned exclusively by writerLoop (never touches s.mu):
-	opsSinceQuota     int
-	lastQuotaDegraded bool
-	pendingTxAttr     WriteOpAttribution
-	lastStatDBBytes   int64
-	lastStatWALBytes  int64
-	hasStatBaseline   bool
+	opsSinceQuota                    int
+	lastQuotaDegraded                bool
+	pendingTxAttr                    WriteOpAttribution
+	lastStatDBBytes                  int64
+	lastStatWALBytes                 int64
+	hasStatBaseline                  bool
+	experimentalCompactSeqRanges     atomic.Bool
+	experimentalGroupScanRangeWrites atomic.Bool
 
 	diagMu                sync.Mutex
 	maxObservedQueueDepth int
@@ -544,6 +559,14 @@ func (w *SQLiteGroupWriter) submit(ctx context.Context, op *writeOp, wrapPreComm
 
 	var sent bool
 	var abortedErr error
+	if op.kind == opStoreEvents && len(op.eventsList) > 0 {
+		w.registerSeqBarriers(op.eventsList)
+	}
+	if (op.kind == opStoreDetectionBatch || op.kind == opStoreScanStatuses) && len(op.scanRecords) > 0 {
+		if err := w.waitForPendingSequences(ctx, op.scanRecords); err != nil {
+			return writeOpResult{err: err}
+		}
+	}
 	select {
 	case w.ch <- op:
 		sent = true
@@ -954,8 +977,66 @@ func (w *SQLiteGroupWriter) flush(ctx context.Context) error {
 }
 
 func (w *SQLiteGroupWriter) finishOp(op *writeOp, res writeOpResult) {
+	if op.kind == opStoreEvents && len(op.eventsList) > 0 {
+		w.releaseSeqBarriers(op.eventsList)
+	}
 	op.state.Store(opStateFinished)
 	op.done <- res
+}
+
+func (w *SQLiteGroupWriter) registerSeqBarriers(evs []*events.CanonicalEvent) {
+	w.pendingSeqMu.Lock()
+	defer w.pendingSeqMu.Unlock()
+	if w.pendingSeqBarriers == nil {
+		w.pendingSeqBarriers = make(map[seqBarrierKey]chan struct{})
+	}
+	for _, ev := range evs {
+		if ev == nil || ev.DeviceID == "" || ev.StreamGenerationID == "" || ev.SeqNo <= 0 {
+			continue
+		}
+		k := seqBarrierKey{deviceID: ev.DeviceID, streamGenID: ev.StreamGenerationID, seqNo: ev.SeqNo}
+		if _, exists := w.pendingSeqBarriers[k]; !exists {
+			w.pendingSeqBarriers[k] = make(chan struct{})
+		}
+	}
+}
+
+func (w *SQLiteGroupWriter) releaseSeqBarriers(evs []*events.CanonicalEvent) {
+	w.pendingSeqMu.Lock()
+	defer w.pendingSeqMu.Unlock()
+	if w.pendingSeqBarriers == nil {
+		return
+	}
+	for _, ev := range evs {
+		if ev == nil || ev.DeviceID == "" || ev.StreamGenerationID == "" || ev.SeqNo <= 0 {
+			continue
+		}
+		k := seqBarrierKey{deviceID: ev.DeviceID, streamGenID: ev.StreamGenerationID, seqNo: ev.SeqNo}
+		if ch, ok := w.pendingSeqBarriers[k]; ok {
+			close(ch)
+			delete(w.pendingSeqBarriers, k)
+		}
+	}
+}
+
+func (w *SQLiteGroupWriter) waitForPendingSequences(ctx context.Context, recs []*interfaces.ScanStatusRecord) error {
+	for _, rec := range recs {
+		if rec == nil || rec.DeviceID == "" || rec.StreamGenerationID == "" || rec.SeqNo <= 0 {
+			continue
+		}
+		k := seqBarrierKey{deviceID: rec.DeviceID, streamGenID: rec.StreamGenerationID, seqNo: rec.SeqNo}
+		w.pendingSeqMu.Lock()
+		ch := w.pendingSeqBarriers[k]
+		w.pendingSeqMu.Unlock()
+		if ch != nil {
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	return nil
 }
 
 func (w *SQLiteGroupWriter) writerLoop() {
@@ -1274,6 +1355,23 @@ func (w *SQLiteGroupWriter) executeGroupUnit(batch []*writeOp) {
 			}
 			return
 		}
+	}
+
+	// Ensure sequence-registering opStoreEvents execute before dependent
+	// opStoreDetectionBatch / opStoreScanStatuses within the same coalesced tx.
+	if len(batch) > 1 {
+		ordered := make([]*writeOp, 0, len(batch))
+		for _, op := range batch {
+			if op.kind == opStoreEvents {
+				ordered = append(ordered, op)
+			}
+		}
+		for _, op := range batch {
+			if op.kind != opStoreEvents {
+				ordered = append(ordered, op)
+			}
+		}
+		batch = ordered
 	}
 
 	prepStates := make([]unitPrepState, len(batch))
@@ -1987,6 +2085,12 @@ func (w *SQLiteGroupWriter) bindTxStmts(ctx context.Context, tx *sql.Tx) txBound
 	}
 }
 
+type compactRangeKey struct {
+	dev    string
+	gen    string
+	tenant string
+}
+
 type seqTxCache struct {
 	s                *SQLiteStorage
 	loaded           bool
@@ -1995,6 +2099,7 @@ type seqTxCache struct {
 	dirtySeq         bool
 	ensuredWatermark map[string]bool
 	dirtyWatermarks  map[string][2]string
+	compactRanges    map[compactRangeKey][]int64
 }
 
 func newSeqTxCache(s *SQLiteStorage) *seqTxCache {
@@ -2002,7 +2107,72 @@ func newSeqTxCache(s *SQLiteStorage) *seqTxCache {
 		s:                s,
 		ensuredWatermark: make(map[string]bool, 4),
 		dirtyWatermarks:  make(map[string][2]string, 4),
+		compactRanges:    make(map[compactRangeKey][]int64, 4),
 	}
+}
+
+func (c *seqTxCache) addCompactRange(dev, gen, tenant string, seq int64) {
+	if dev == "" || gen == "" || tenant == "" || seq < 1 {
+		return
+	}
+	k := compactRangeKey{dev: dev, gen: gen, tenant: tenant}
+	c.compactRanges[k] = append(c.compactRanges[k], seq)
+}
+
+func (c *seqTxCache) flushCompactRanges(ctx context.Context, tx sqlQueryRunner, attr *WriteOpAttribution) error {
+	if len(c.compactRanges) == 0 {
+		return nil
+	}
+	for k, seqs := range c.compactRanges {
+		if len(seqs) == 0 {
+			continue
+		}
+		sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+		// Coalesce contiguous sequences into [start, end] intervals.
+		start := seqs[0]
+		end := seqs[0]
+		flushInterval := func(sSeq, eSeq int64) error {
+			// Try to extend an immediately preceding PENDING_SCAN range for the same (dev, gen, tenant).
+			res, err := tx.ExecContext(ctx, `
+				UPDATE detection_sequence_ranges
+				SET end_seq = ?, updated_at = CURRENT_TIMESTAMP
+				WHERE device_id = ? AND stream_generation_id = ? AND tenant_id = ? AND disposition = ? AND end_seq = ?
+			`, eSeq, k.dev, k.gen, k.tenant, SequenceDispositionPendingScan, sSeq-1)
+			if err != nil {
+				return fmt.Errorf("%w: extend compact sequence range: %w", ErrStoreFailedBeforeCommit, err)
+			}
+			n, _ := res.RowsAffected()
+			if n == 0 {
+				if _, err := tx.ExecContext(ctx, `
+					INSERT OR IGNORE INTO detection_sequence_ranges (
+						device_id, stream_generation_id, start_seq, end_seq, tenant_id, disposition, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+				`, k.dev, k.gen, sSeq, eSeq, k.tenant, SequenceDispositionPendingScan); err != nil {
+					return fmt.Errorf("%w: insert compact sequence range: %w", ErrStoreFailedBeforeCommit, err)
+				}
+			}
+			if attr != nil {
+				attr.SequenceLedgerWrites++
+			}
+			return nil
+		}
+		for i := 1; i < len(seqs); i++ {
+			if seqs[i] == end || seqs[i] == end+1 {
+				end = seqs[i]
+				continue
+			}
+			if err := flushInterval(start, end); err != nil {
+				return err
+			}
+			start = seqs[i]
+			end = seqs[i]
+		}
+		if err := flushInterval(start, end); err != nil {
+			return err
+		}
+	}
+	clear(c.compactRanges)
+	return nil
 }
 
 func (c *seqTxCache) ensureAgentState(ctx context.Context, stmts *writerPreparedStmts) error {
@@ -2168,6 +2338,16 @@ func (w *SQLiteGroupWriter) tryFastGroupCommit(ctx context.Context, batch []*wri
 			}
 			if evRefsSat {
 				signals = append(signals, makeEvidenceRefsSaturatedSignal("remove_event"))
+			}
+
+		case opCustomTx:
+			if err := seqCache.flushSeq(ctx, stmts); err != nil {
+				return nil, signals, err
+			}
+			if op.customFn != nil {
+				if cErr := op.customFn(ctx, tx); cErr != nil {
+					return nil, nil, cErr
+				}
 			}
 
 		case opForwarderBatch:
@@ -2338,6 +2518,9 @@ func (w *SQLiteGroupWriter) tryFastGroupCommit(ctx context.Context, batch []*wri
 
 	if err := seqCache.flushSeq(ctx, stmts); err != nil {
 		return nil, signals, err
+	}
+	if err := seqCache.flushCompactRanges(ctx, tx, &w.pendingTxAttr); err != nil {
+		return nil, nil, err
 	}
 	if err := seqCache.flushWatermarks(ctx, tx, &w.pendingTxAttr); err != nil {
 		return nil, signals, fmt.Errorf("%w: %w", ErrStoreFailedBeforeCommit, err)
@@ -3199,10 +3382,15 @@ func (w *SQLiteGroupWriter) execStoreEventFastInTx(ctx context.Context, tx sqlQu
 		seqCache.ensuredWatermark[streamKey] = true
 	}
 	disposition := initialDispositionForEvent(event)
-	if _, sErr := stmts.insertSeqState.ExecContext(ctx, w.s.deviceID, activeGenID, event.SeqNo, event.TenantID, event.EventID, disposition); sErr != nil {
-		return nil, fmt.Errorf("%w: insert sequence disposition state: %w", ErrStoreFailedBeforeCommit, sErr)
+	if w.experimentalCompactSeqRanges.Load() && disposition == SequenceDispositionPendingScan {
+		// Opt-in compact sequence-range mode: coalesce per-tx PENDING_SCAN sequences into detection_sequence_ranges.
+		seqCache.addCompactRange(w.s.deviceID, activeGenID, event.TenantID, event.SeqNo)
+	} else {
+		if _, sErr := stmts.insertSeqState.ExecContext(ctx, w.s.deviceID, activeGenID, event.SeqNo, event.TenantID, event.EventID, disposition); sErr != nil {
+			return nil, fmt.Errorf("%w: insert sequence disposition state: %w", ErrStoreFailedBeforeCommit, sErr)
+		}
+		w.pendingTxAttr.SequenceLedgerWrites++
 	}
-	w.pendingTxAttr.SequenceLedgerWrites++
 	if disposition == SequenceDispositionNonScannable {
 		seqCache.markDirtyWatermark(w.s.deviceID, activeGenID)
 	}

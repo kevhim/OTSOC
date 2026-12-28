@@ -139,7 +139,14 @@ func main() {
 	}()
 
 	// 4. Forwarder Initialization
-	fwd := forwarder.NewForwarder(cfg.APIAddr, cfg.TenantID, db)
+	fwd, err := forwarder.NewForwarderWithTLS(cfg.APIAddr, cfg.TenantID, db, forwarder.TLSConfig{
+		CertFile: cfg.TLSCertFile,
+		KeyFile:  cfg.TLSKeyFile,
+		CAFile:   cfg.TLSCAFile,
+	})
+	if err != nil {
+		log.Fatalf("Failed to initialize TLS forwarder: %v", err)
+	}
 	if err := fwd.Start(ctx); err != nil {
 		log.Fatalf("Failed to start forwarder: %v", err)
 	}

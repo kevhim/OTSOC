@@ -37,6 +37,8 @@ func main() {
 	gwLingerFlag := flag.Duration("gw-linger", 0, "Experimental opt-in: override GroupWriter Linger (0=default 15ms)")
 	gwMaxAccumFlag := flag.Duration("gw-max-accum", 0, "Experimental opt-in: override GroupWriter MaxAccumulationWait (0=default 50ms)")
 	expV2Flag := flag.Bool("experimental-v2-ranges", false, "Experimental opt-in: enable Candidate B compact ranges + v2 range transport (default false)")
+	expCompactSeqFlag := flag.Bool("experimental-compact-seq-ranges", false, "Experimental opt-in: enable compact sequence-range persistence (default false)")
+	expGroupRangeFlag := flag.Bool("experimental-group-scan-range-writes", false, "Experimental opt-in: route scan-range writes through SQLiteGroupWriter (default false)")
 	flag.Parse()
 
 	rmode, rErr := qualification.ParseReceiverMode(*recvModeFlag)
@@ -48,26 +50,28 @@ func main() {
 	defer stop()
 
 	res, err := qualification.RunProductionRateBenchmark(ctx, qualification.ProdRateBenchConfig{
-		GroupWriterEnabled:      *gwEnabled,
-		TargetEPS:               *epsFlag,
-		Duration:                *durFlag,
-		WorkDir:                 *workDirFlag,
-		PositiveFindingEveryN:   *findingEveryFlag,
-		ForwardScanStatuses:     *fwdStatusesFlag,
-		ReceiverMode:            rmode,
-		AsyncCommitDelay:        *asyncDelayFlag,
-		OutageAfter:             *outageAfterFlag,
-		OutageDuration:          *outageDurFlag,
-		DrainTimeout:            *drainTimeoutFlag,
-		SkipDetection:           *skipDetFlag,
-		SkipForwarder:           *skipFwdFlag,
-		DeferRemoval:            *deferRemFlag,
-		PrepopulateRemoveOnly:   *prepopRemFlag,
-		PageSize:                *pageSizeFlag,
-		PreCloseSnapshotDir:     *snapDirFlag,
-		GroupWriterLinger:       *gwLingerFlag,
-		GroupWriterMaxAccumWait: *gwMaxAccumFlag,
-		ExperimentalV2Ranges:    *expV2Flag,
+		GroupWriterEnabled:               *gwEnabled,
+		TargetEPS:                        *epsFlag,
+		Duration:                         *durFlag,
+		WorkDir:                          *workDirFlag,
+		PositiveFindingEveryN:            *findingEveryFlag,
+		ForwardScanStatuses:              *fwdStatusesFlag,
+		ReceiverMode:                     rmode,
+		AsyncCommitDelay:                 *asyncDelayFlag,
+		OutageAfter:                      *outageAfterFlag,
+		OutageDuration:                   *outageDurFlag,
+		DrainTimeout:                     *drainTimeoutFlag,
+		SkipDetection:                    *skipDetFlag,
+		SkipForwarder:                    *skipFwdFlag,
+		DeferRemoval:                     *deferRemFlag,
+		PrepopulateRemoveOnly:            *prepopRemFlag,
+		PageSize:                         *pageSizeFlag,
+		PreCloseSnapshotDir:              *snapDirFlag,
+		GroupWriterLinger:                *gwLingerFlag,
+		GroupWriterMaxAccumWait:          *gwMaxAccumFlag,
+		ExperimentalV2Ranges:             *expV2Flag,
+		ExperimentalCompactSeqRanges:     *expCompactSeqFlag,
+		ExperimentalGroupScanRangeWrites: *expGroupRangeFlag,
 	})
 	if err != nil {
 		log.Fatalf("production rate benchmark failed: %v", err)
