@@ -3,10 +3,10 @@
 > **Mandatory:** Future agents must read this file before modifying project files.
 
 ## Branch & Commit References
-- **Active Feature Branch:** `feature/phase-4-rules-governor-completion`
-- **Synchronized Milestone Branch:** `till-phase-12`
-- **Base Commit (prior):** `053f3d8b6991ee407ce3013f599af1d4991dd400`
-- **Target Integration Branch:** `main` (PRs #7 and #9 merged; draft PR #10 open at `99f9cd6dab15be977f3489c23c5d9a042d2b5325`)
+- **Active Phase 12 Workstream Branch:** `phase12/pilot-activation-readiness` (branched from `45bc73c043ae848dd90bc19e929735d1c67fc947`)
+- **Governor/CI Feature Branch:** `feature/phase-4-rules-governor-completion` (`45bc73c043ae848dd90bc19e929735d1c67fc947`, PR #11 open -> `main`)
+- **Synchronized Milestone Branch:** `till-phase-12` (`45bc73c043ae848dd90bc19e929735d1c67fc947`)
+- **Target Integration Branch:** `main` (PRs #7 and #9 merged; draft PR #10 superseded)
 
 ## Workstream Ownership & Decisions
 - **Governor & Phase 4–12 CI Qualification:** `feature/phase-4-rules-governor-completion` is the authoritative development branch; `till-phase-12` mirrors it via fast-forward pushes only.
