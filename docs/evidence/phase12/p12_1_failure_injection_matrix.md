@@ -1,0 +1,22 @@
+# Phase 12 — P12.1 Failure-Injection & Recovery Matrix
+
+## 1. Environment Isolation
+- **Temporary Compose Project:** `otsoc_p12_test` (`scratch/p12_test/docker-compose.p12.yml`)
+  - `otsoc_p12_postgres` (`127.0.0.1:5434`, `p12test`), `otsoc_p12_valkey` (`127.0.0.1:6380`), `otsoc_p12_keycloak` (`127.0.0.1:8081`).
+  - All 12 migrations (`001`–`012`) applied (`25` tables).
+- **Persistent Development Resources Untouched:** `redcyberfox_postgres` (`5433`), `redcyberfox_valkey` (`6379`), `otsoc_keycloak_dev` (`8080`), `otsoc_lab_*`.
+
+## 2. Failure-Injection Matrix
+
+| Test ID | Component | Failure Injected | Status | Evidence |
+| :--- | :--- | :--- | :--- | :--- |
+| `FI-01` | OTSensor + API | API outage & recovery (in-process) | **PASS** | `TestDurability_APIOutageAndRecovery_NoDuplicates` (`0.03s`) |
+| `FI-02` | OTSensor | Crash after SQLite write before checkpoint | **PASS** | `TestDurability_CrashAfterSQLiteBeforeCheckpoint_SafeReplay` (`0.10s`) |
+| `FI-03` | OTSensor | Queue-full backpressure & missing mTLS cert | **PASS** | `TestEndToEnd_MTLSForwarderAndBackpressure` (`0.21s`) |
+| `FI-04` | OTSensor | Log rotation & partial-line reads | **PASS** | `TestStreamLogOnce_CheckpointsPartialRotationAndSQLite` (`0.11s`) |
+| `FI-05` | Worker | Worker crash/lease recovery & contention | **PASS** (live PG) | `server/cmd/worker` `10/10` PASS (`1.890s`) on `otsoc_p12_postgres` (`TestGateA`, `TestGateB`, `TestGateC` `20/20` conserved, `TestProcessInboxItem_StaleLeaseRollsBackEventAndAlert_LivePostgres`) |
+| `FI-06` | PostgreSQL | `otsoc_p12_postgres` stop/restore (`~3.8s`) | **PASS** | `errExit=1` while stopped; `/run/postgresql:5432 - accepting connections` restored |
+| `FI-07` | Valkey | `otsoc_p12_valkey` stop/restore (`~2.7s`) | **PASS / N/A** | `errExit=1` while stopped; `PONG` restored; `TestRunWorkers_Orchestration_ValkeyIndependent_LivePostgres` PASS confirms worker inbox is Valkey-independent |
+| `FI-08` | Intelligence | Lookup/enrichment & replay on `otsoc_p12_postgres` | **PASS** | `EnrichIntelligenceTx` & `ResolveOrCreateOTAssetTx` fixed; `TestEnrichIntelligenceTx_MatchExpiryIdempotencyAndIsolation` PASS (`0.06s`); `TestCorrelateAndAssessRiskTx_*` `4/4` PASS (`0.466s`); `server/internal/db` PASS (`1.909s`) |
+| `FI-09` | Keycloak | `otsoc_p12_keycloak` stop/restore & protected-route auth | **PASS** | `oidc_verifier.go` fixed for array `aud`; `GET /v1/ot/assets` + `POST /v1/ot/assets/approve`: `200, 401, 401, 403` before, during (cached JWKS), and after outage |
+| `FI-10` | Live OTSensor + API | Live `otsensor_p12.exe` SQLite buffering & replay (`run_04`) | **PASS** | `flow_id=1001` (`5e172603-8929-5110-bde0-f5597b487bdd`) baseline + `flow_id=1002` (`9c11d750-1fdc-51d1-b070-35845b84f851`) buffered in `sensor.db` (`PENDING`, `attempt_count=1`) during API outage and replayed to `ingestion_inbox` (`completed`) & `events` after API restart; `0` pending, `0` duplicates |

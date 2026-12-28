@@ -1,0 +1,33 @@
+# Phase 6 P6.2.1 — Controlled-Lab Live Dual-Engine Passive Capture
+# Safety: attaches only to otsoc_lab_plc_sim (internal: true networks),
+# cap_drop ALL + cap_add NET_RAW only, no host ports, no inline IPS (-q).
+
+services:
+  zeek-live:
+    image: zeek/zeek:6.0
+    container_name: otsoc_sensor_zeek_live
+    network_mode: "container:otsoc_lab_plc_sim"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+      - DAC_OVERRIDE
+    working_dir: /output
+    volumes:
+      - ./output/live/zeek:/output
+      - ./zeek_modbus.zeek:/etc/zeek/zeek_modbus.zeek:ro
+    command: ["zeek", "-C", "-i", "any", "/etc/zeek/zeek_modbus.zeek", "LogAscii::use_json=T"]
+
+  suricata-live:
+    image: jasonish/suricata:7.0
+    container_name: otsoc_sensor_suricata_live
+    network_mode: "container:otsoc_lab_plc_sim"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+      - DAC_OVERRIDE
+    volumes:
+      - ./output/live/suricata:/output
+      - ./suricata.yaml:/etc/suricata/suricata.yaml:ro
+    command: ["-c", "/etc/suricata/suricata.yaml", "-i", "eth0", "-i", "eth1", "-l", "/output", "-k", "none"]

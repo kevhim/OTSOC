@@ -62,6 +62,9 @@ func main() {
 	authStore := db.NewAgentRegistryStore(sqlDB)
 	opRetentionHandler := api.RequireOperatorOnly(retentionReadinessHandler)
 	var opEventsHandler, opAlertsHandler http.Handler
+	var opOTAssetsHandler, opOTZonesHandler, opOTConduitsHandler, opOTModbusHandler http.Handler
+	var opOTAssetsApproveHandler, opOTConduitsReviewHandler, opOTZonesAssignHandler, opOTAuditHandler http.Handler
+	var opOTIncidentsHandler, opOTRiskHandler, opOTIncidentTransitionHandler, opSearchHandler, opIntelHandler http.Handler
 	if readHandler != nil {
 		opEventsHandler = api.RequireOperatorOnly(http.HandlerFunc(readHandler.ServeEvents))
 		opAlertsHandler = api.RequireOperatorOnly(http.HandlerFunc(readHandler.ServeAlerts))
@@ -74,6 +77,21 @@ func main() {
 			opEventsHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermEventsRead, http.HandlerFunc(readHandler.ServeEvents)))
 			opAlertsHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermAlertsRead, http.HandlerFunc(readHandler.ServeAlerts)))
 		}
+		if dbpool != nil {
+			opOTAssetsHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermEventsRead, api.HandleListOTAssets(dbpool)))
+			opOTZonesHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermEventsRead, api.HandleListOTZones(dbpool)))
+			opOTConduitsHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermEventsRead, api.HandleListOTConduits(dbpool)))
+			opOTModbusHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermEventsRead, api.HandleListOTModbusTransactions(dbpool)))
+			opOTAssetsApproveHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermAdminManage, api.HandleApproveOTAsset(dbpool)))
+			opOTConduitsReviewHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermAdminManage, api.HandleReviewOTConduit(dbpool)))
+			opOTZonesAssignHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermAdminManage, api.HandleAssignOTZone(dbpool)))
+			opOTAuditHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermEventsRead, api.HandleListOTAudit(dbpool)))
+			opOTIncidentsHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermEventsRead, api.HandleListOTIncidents(dbpool)))
+			opOTRiskHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermEventsRead, api.HandleListOTRiskAssessments(dbpool)))
+			opOTIncidentTransitionHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermAdminManage, api.HandleTransitionOTIncident(dbpool)))
+			opSearchHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermEventsRead, api.HandleSearch(dbpool)))
+			opIntelHandler = api.OperatorAuthMiddleware(oidcVerifier, opStore, api.RequireOperatorPermission(db.PermEventsRead, api.HandleListOTIntelligence(dbpool)))
+		}
 	}
 	mux := newServerMux(
 		api.AgentAuthMiddleware(authStore, ingestHandler),
@@ -82,11 +100,27 @@ func main() {
 		opRetentionHandler,
 		nil,
 	)
+	mux.HandleFunc("/readyz", api.HandleReadyz(sqlDB))
 	if opEventsHandler != nil {
 		mux.Handle("/v1/events", opEventsHandler)
 	}
 	if opAlertsHandler != nil {
 		mux.Handle("/v1/alerts", opAlertsHandler)
+	}
+	if opOTAssetsHandler != nil {
+		mux.Handle("/v1/ot/assets", opOTAssetsHandler)
+		mux.Handle("/v1/ot/zones", opOTZonesHandler)
+		mux.Handle("/v1/ot/conduits", opOTConduitsHandler)
+		mux.Handle("/v1/ot/modbus-transactions", opOTModbusHandler)
+		mux.Handle("/v1/ot/assets/approve", opOTAssetsApproveHandler)
+		mux.Handle("/v1/ot/conduits/review", opOTConduitsReviewHandler)
+		mux.Handle("/v1/ot/zones/assign", opOTZonesAssignHandler)
+		mux.Handle("/v1/ot/audit", opOTAuditHandler)
+		mux.Handle("/v1/ot/incidents", opOTIncidentsHandler)
+		mux.Handle("/v1/ot/risk-assessments", opOTRiskHandler)
+		mux.Handle("/v1/ot/incidents/transition", opOTIncidentTransitionHandler)
+		mux.Handle("/v1/search", opSearchHandler)
+		mux.Handle("/v1/ot/intelligence", opIntelHandler)
 	}
 
 	tlsCfg, err := buildServerTLSConfig(cfg)
@@ -96,7 +130,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              cfg.APIAddr,
-		Handler:           mux,
+		Handler:           api.SecurityHeadersMiddleware(mux),
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,

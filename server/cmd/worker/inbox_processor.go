@@ -75,6 +75,26 @@ func ProcessInboxItem(ctx context.Context, pool *pgxpool.Pool, item db.InboxItem
 			_ = db.RetryInboxEvent(ctx, pool, item.TenantID, item.EventID, leaseOwner, err.Error(), 500*time.Millisecond)
 			return err
 		}
+		if err := db.EnrichCanonicalEventOTContextTx(ctx, tx, &ev); err != nil {
+			_ = tx.Rollback(ctx)
+			_ = db.RetryInboxEvent(ctx, pool, item.TenantID, item.EventID, leaseOwner, err.Error(), 500*time.Millisecond)
+			return err
+		}
+		if err := db.EnrichModbusTransactionTx(ctx, tx, &ev); err != nil {
+			_ = tx.Rollback(ctx)
+			_ = db.RetryInboxEvent(ctx, pool, item.TenantID, item.EventID, leaseOwner, err.Error(), 500*time.Millisecond)
+			return err
+		}
+		if err := db.CorrelateAndAssessRiskTx(ctx, tx, &ev); err != nil {
+			_ = tx.Rollback(ctx)
+			_ = db.RetryInboxEvent(ctx, pool, item.TenantID, item.EventID, leaseOwner, err.Error(), 500*time.Millisecond)
+			return err
+		}
+		if err := db.EnrichIntelligenceTx(ctx, tx, &ev); err != nil {
+			_ = tx.Rollback(ctx)
+			_ = db.RetryInboxEvent(ctx, pool, item.TenantID, item.EventID, leaseOwner, err.Error(), 500*time.Millisecond)
+			return err
+		}
 	}
 
 	tag, err := tx.Exec(ctx, `

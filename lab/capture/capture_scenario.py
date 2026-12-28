@@ -22,33 +22,39 @@ def run_capture_for_scenario(scenario_id: str, execution_id: str) -> Dict[str, A
     manifest_dir.mkdir(parents=True, exist_ok=True)
 
     pcap_file = pcap_dir / f"{scenario_id}.pcap"
-    cap_name = f"otsoc_cap_{scenario_id.lower()}"
+    cap_name = f"otsoc_cap_{execution_id}_{scenario_id.lower()}"
     started_at = datetime.now(timezone.utc).isoformat()
 
-    # Start bounded tcpdump attached to plc-sim network namespace (no privileged mode, no host ports)
+    # Start bounded tcpdump attached to plc-sim network namespace (NET_RAW only, no NET_ADMIN, no host ports)
     cap_cmd = [
-        "docker", "run", "-d", "--rm", "--name", cap_name,
+        "docker", "run", "-d", "--name", cap_name,
         "--network", "container:otsoc_lab_plc_sim",
-        "--cap-add", "NET_RAW", "--cap-add", "NET_ADMIN",
+        "--cap-add", "NET_RAW",
         "-v", f"{pcap_dir.resolve()}:/capture",
         "lab-capture",
-        "tcpdump", "-i", "any", "-nn", "-U", "-w", f"/capture/{scenario_id}.pcap", "tcp port 5020",
+        "tcpdump", "--immediate-mode", "-i", "any", "-nn", "-U", "-w", f"/capture/{scenario_id}.pcap", "tcp port 5020",
     ]
     subprocess.run(cap_cmd, check=True, stdout=subprocess.DEVNULL)
     time.sleep(1.0)
 
     try:
         if scenario_id.startswith("S5-N"):
-            container = "otsoc_lab_ews_sim" if scenario_id == "S5-N3" else "otsoc_lab_hmi_sim"
+            if scenario_id == "S5-N3":
+                container = "otsoc_lab_ews_sim"
+            elif scenario_id == "S5-N2":
+                container = "otsoc_lab_scada_sim"
+            else:
+                container = "otsoc_lab_hmi_sim"
             scen_cmd = ["docker", "exec", container, "python3", "scenarios_normal.py", scenario_id]
         else:
             container = "otsoc_lab_ews_sim" if scenario_id == "S5-A4" else "otsoc_lab_hmi_sim"
             scen_cmd = ["docker", "exec", container, "python3", "scenarios_abnormal.py", "--scenario", scenario_id, "--execution-id", execution_id]
-        proc = subprocess.run(scen_cmd, capture_output=True, text=True, check=True)
+        proc = subprocess.run(scen_cmd, capture_output=True, text=True, check=True, timeout=30)
         scen_out = json.loads(proc.stdout)
     finally:
-        subprocess.run(["docker", "stop", "-t", "2", cap_name], capture_output=True)
-        time.sleep(0.5)
+        subprocess.run(["docker", "stop", "-t", "5", cap_name], capture_output=True)
+        subprocess.run(["docker", "wait", cap_name], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", cap_name], capture_output=True)
 
     parsed = read_pcap_packets(pcap_file)
     manifest = {
@@ -62,7 +68,7 @@ def run_capture_for_scenario(scenario_id: str, execution_id: str) -> Dict[str, A
         "pcap_size_bytes": parsed["size_bytes"],
         "sha256": parsed["sha256"],
         "packet_count": parsed["packet_count"],
-        "modbus_packet_count": parsed["modbus_packet_count"],
+        "modbus_frame_count": parsed["modbus_frame_count"],
         "scenario_result": scen_out,
     }
     (manifest_dir / f"{scenario_id}.json").write_text(json.dumps(manifest, indent=2))

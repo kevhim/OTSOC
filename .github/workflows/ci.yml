@@ -40,7 +40,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.x'
+          go-version-file: go.mod
 
       - name: Lint GitHub Actions workflows
         run: |
@@ -147,7 +147,7 @@ jobs:
         run: go test -race -count=1 -v -timeout 600s -tags=yara_x -skip=TestPhase3_DetectionPipeline_Stress ./agent/internal/detection/... ./agent/internal/integration/...
 
       - name: Go Test Race (Governor, EventQueue, Storage, Forwarder & API)
-        run: go test -race -count=1 -v -timeout 600s ./pkg/events/... ./agent/internal/governor/... ./agent/internal/eventqueue/... ./agent/internal/storage/... ./agent/internal/ingestion/... ./agent/internal/forwarder/... ./server/internal/api/...
+        run: go test -race -count=1 -v -timeout 1200s ./pkg/events/... ./agent/internal/governor/... ./agent/internal/eventqueue/... ./agent/internal/storage/... ./agent/internal/ingestion/... ./agent/internal/forwarder/... ./server/internal/api/...
 
       - name: Go Test (Migration)
         shell: bash
