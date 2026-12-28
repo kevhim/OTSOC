@@ -1,0 +1,75 @@
+name: Supply-Chain Security Scans
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main, "feature/**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  govulncheck:
+    name: Go Vulnerability Scan (govulncheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+      - name: Run govulncheck
+        run: |
+          mkdir -p artifacts/security
+          govulncheck -format json ./... > artifacts/security/govulncheck.json || true
+          govulncheck ./...
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: govulncheck-report
+          path: artifacts/security/govulncheck.json
+
+  pip-audit:
+    name: Python Dependency Scan (pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pip-audit
+        run: python -m pip install --upgrade pip && pip install pip-audit==2.9.0
+      - name: Run pip-audit on lab/plc/requirements.txt
+        run: |
+          mkdir -p artifacts/security
+          pip-audit -r lab/plc/requirements.txt -f json -o artifacts/security/pip-audit.json || true
+          pip-audit -r lab/plc/requirements.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pip-audit-report
+          path: artifacts/security/pip-audit.json
+
+  trivy:
+    name: Repository & IaC Scan (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Trivy filesystem scan
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "vuln,misconfig,secret"
+          severity: "HIGH,CRITICAL"
+          exit-code: "1"
+          skip-dirs: "sensor_data,scratch,docs/evidence/phase4/diagnostics"
+          format: "sarif"
+          output: "artifacts/security/trivy.sarif"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trivy-report
+          path: artifacts/security/trivy.sarif
