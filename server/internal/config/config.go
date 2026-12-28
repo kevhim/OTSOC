@@ -184,8 +184,8 @@ func VerifyDatabaseIdentity(ctx context.Context, pool *pgxpool.Pool, expectedRol
 			rolcreaterole,
 			rolreplication,
 			rolbypassrls,
-			pg_has_role(session_user, 'otsoc_api_role', 'MEMBER'),
-			pg_has_role(session_user, 'otsoc_worker_role', 'MEMBER'),
+			pg_has_role(session_user, 'otsoc_api_role', 'USAGE'),
+			pg_has_role(session_user, 'otsoc_worker_role', 'USAGE'),
 			pg_has_role(session_user, 'otsoc_migrator_role', 'MEMBER')
 		FROM pg_roles
 		WHERE rolname = session_user
@@ -205,8 +205,12 @@ func VerifyDatabaseIdentity(ctx context.Context, pool *pgxpool.Pool, expectedRol
 			SELECT 1 FROM pg_roles
 			WHERE rolname IN (
 				'pg_read_all_data', 'pg_write_all_data',
+				'pg_read_all_settings', 'pg_read_all_stats',
+				'pg_stat_scan_tables', 'pg_monitor', 'pg_database_owner',
 				'pg_read_server_files', 'pg_write_server_files',
-				'pg_execute_server_program', 'pg_monitor', 'pg_signal_backend'
+				'pg_execute_server_program', 'pg_signal_backend',
+				'pg_checkpoint', 'pg_use_reserved_connections',
+				'pg_create_subscription'
 			)
 			AND pg_has_role(session_user, rolname, 'MEMBER')
 		)
