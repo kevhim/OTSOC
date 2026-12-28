@@ -3,7 +3,7 @@
 > **Mandatory:** Future agents must read this file before modifying project files.
 
 ## Branch & Commit References
-- **Active Phase 12 Workstream Branch:** `phase12/pilot-activation-readiness` (branched from `45bc73c043ae848dd90bc19e929735d1c67fc947`)
+- **Active Phase 12 Workstream Branch:** `phase12/pilot-activation-readiness` (branched from `45bc73c043ae848dd90bc19e929735d1c67fc947`; `P12.1-D` at `71456ae20285775e155e7cc4fa64b9c8f7c6ce59`)
 - **Governor/CI Feature Branch:** `feature/phase-4-rules-governor-completion` (`45bc73c043ae848dd90bc19e929735d1c67fc947`, PR #11 open -> `main`)
 - **Synchronized Milestone Branch:** `till-phase-12` (`45bc73c043ae848dd90bc19e929735d1c67fc947`)
 - **Target Integration Branch:** `main` (PRs #7 and #9 merged; draft PR #10 superseded)
@@ -18,5 +18,5 @@
 - **Commit `99f9cd6` (Draft PR #10):** Main CI `#110` (`52305183303`) **PASS**; Supply-Chain `#18` (`52305183260`) **PASS**.
 
 ## Blockers & Next Action
-- **Phase 12 Pilot Activation:** `READY WITH CONDITIONS` — gated on Pilot Owner, OT/Site Owner, and Security Contact approvals, plus `P9-F03`/`P9-F04` and production IdP separation.
-- **Next Action:** Verify push Main CI and Supply-Chain runs on the new governor test reconciliation commit, then resolve draft PR #10 (update or close as superseded) without creating duplicate PRs.
+- **Phase 12 Pilot Activation:** `READY WITH CONDITIONS` — `P12.1` (`FI-01`–`FI-10`, `P12.1-D` schema/agent-table backup & restore) and `P12.2` (`p12_2_observability_evidence.md`) are **PASS**; `GATE-01`–`03`, `GATE-05`, `GATE-06` (`P9-F04`), `GATE-07` (`P9-F03`), and `GATE-09` remain **EXTERNAL BLOCKED** pending owner approvals and pilot infrastructure provisioning.
+- **Next Action:** Obtain `GATE-01`–`GATE-03` written approvals and provision `GATE-05`/`GATE-06`/`GATE-07`/`GATE-09` prerequisites before any restricted non-production pilot activation.
