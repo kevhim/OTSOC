@@ -41,10 +41,12 @@ jobs:
       - name: Run govulncheck (default and yara_x)
         run: |
           mkdir -p artifacts/security
-          set +e
           govulncheck -format json ./... > artifacts/security/govulncheck-default.json
+          govulncheck -format json -tags yara_x ./... > artifacts/security/govulncheck-yarax.json
+          set +e
+          govulncheck ./...
           RC_DEF=$?
-          govulncheck -tags yara_x -format json ./... > artifacts/security/govulncheck-yarax.json
+          govulncheck -tags yara_x ./...
           RC_YAX=$?
           set -e
           echo "govulncheck default_exit=$RC_DEF yarax_exit=$RC_YAX"

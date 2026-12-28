@@ -1,6 +1,6 @@
 module redcyberfox
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/VirusTotal/yara-x/go v1.20.0
