@@ -26,9 +26,11 @@ jobs:
           cd /tmp/yara-x && cargo cinstall -p yara-x-capi --release --prefix="$HOME/yara-x-env"
           PC_DIR=$(dirname "$(find "$HOME/yara-x-env" -name yara_x_capi.pc | head -n 1)")
           LIB_DIR=$(dirname "$(find "$HOME/yara-x-env" -name 'libyara_x_capi.so*' | head -n 1)")
-          echo "PKG_CONFIG_PATH=$PC_DIR" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$LIB_DIR" >> "$GITHUB_ENV"
-          echo "CGO_ENABLED=1" >> "$GITHUB_ENV"
+          {
+            printf 'PKG_CONFIG_PATH=%s\n' "$PC_DIR"
+            printf 'LD_LIBRARY_PATH=%s\n' "$LIB_DIR"
+            printf 'CGO_ENABLED=1\n'
+          } >> "$GITHUB_ENV"
       - name: Verify YARA-X pkg-config
         run: |
           pkg-config --modversion yara_x_capi
@@ -95,6 +97,7 @@ jobs:
           scan-ref: "."
           scanners: "vuln,misconfig,secret"
           severity: "HIGH,CRITICAL"
+          limit-severities-for-sarif: "true"
           exit-code: "1"
           skip-dirs: "sensor_data,scratch,docs/evidence/phase4/diagnostics"
           format: "sarif"

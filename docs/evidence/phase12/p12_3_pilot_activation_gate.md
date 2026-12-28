@@ -6,7 +6,7 @@
 | `GATE-01` | Authorization | Pilot Owner sign-off | **PENDING** | Pilot Owner | Yes | **PENDING** |
 | `GATE-02` | Authorization | OT/Site Owner written authorization (isolated lab or non-prod SPAN) | **PENDING** | OT / Site Owner | Yes | **PENDING** |
 | `GATE-03` | Authorization | Security Contact risk-acceptance & review | **PENDING** | Security Contact | Yes | **PENDING** |
-| `GATE-04` | Supply Chain | Linux CI `govulncheck` (`v1.1.4` + YARA-X `v1.20.0`), `pip-audit` (`2.9.0` PLC+Sim), `trivy` (`v0.77.0`) | **REMEDIATED (Run #3 Pending): YARA-X C API added to `govulncheck`; `DS-0002` non-root `USER 10001:10001` added to `lab/{plc,sim,capture}/Dockerfile`; `pip-audit` PASS (`0` findings)** | CI / Platform Admin | Yes (for pilot) | **PENDING** |
+| `GATE-04` | Supply Chain | Linux CI `govulncheck` (`v1.1.4` + YARA-X `v1.20.0`), `pip-audit` (`2.9.0` PLC+Sim), `trivy` (`v0.77.0`) | **REMEDIATED (Run #4 Pending): `SC2129` grouped redirect + `limit-severities-for-sarif: "true"` added; `DS-0002` resolved (`0` HIGH/CRITICAL in Run #3 SARIF); `DS-0026` LOW (N/A one-shot capture)** | CI / Platform Admin | Yes (for pilot) | **PENDING** |
 | `GATE-05` | Identity | Dedicated pilot OIDC IdP (separate from `otsoc-dev`) & `otsoc-api` audience | **PENDING** | Platform Admin | Yes | **PENDING** |
 | `GATE-06` | Identity / mTLS | `P9-F04`: Dedicated pilot CA/certs, manual rotation & `agent_certificates` revocation | **OPEN (Compensating controls documented)** | Security / Platform Admin | Prod Blocker (Conditional Pilot) | **PENDING** |
 | `GATE-07` | Database | `P9-F03`: Least-privilege API/worker DB roles & migration role separation | **OPEN (Prod Prerequisite)** | DBA / Platform Admin | Prod Blocker (Conditional Pilot) | **PENDING** |
