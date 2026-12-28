@@ -166,11 +166,14 @@ func (c Config) ValidateWorkerDatabaseConfig() error {
 // VerifyDatabaseIdentity verifies the live PostgreSQL session_user role membership and
 // non-privileged attributes when DATABASE_ROLE_SEPARATION_REQUIRED=true.
 func VerifyDatabaseIdentity(ctx context.Context, pool *pgxpool.Pool, expectedRole string, required bool) error {
-	if !required || pool == nil {
+	if !required {
 		return nil
 	}
+	if pool == nil {
+		return fmt.Errorf("database pool is required when DATABASE_ROLE_SEPARATION_REQUIRED=true")
+	}
 	var sessionUser, currentUser string
-	var rolSuper, rolCreateDB, rolCreateRole bool
+	var rolSuper, rolCreateDB, rolCreateRole, rolReplication, rolBypassRLS bool
 	var isAPI, isWorker, isMigrator bool
 	err := pool.QueryRow(ctx, `
 		SELECT
@@ -179,17 +182,22 @@ func VerifyDatabaseIdentity(ctx context.Context, pool *pgxpool.Pool, expectedRol
 			rolsuper,
 			rolcreatedb,
 			rolcreaterole,
+			rolreplication,
+			rolbypassrls,
 			pg_has_role(session_user, 'otsoc_api_role', 'MEMBER'),
 			pg_has_role(session_user, 'otsoc_worker_role', 'MEMBER'),
 			pg_has_role(session_user, 'otsoc_migrator_role', 'MEMBER')
 		FROM pg_roles
 		WHERE rolname = session_user
-	`).Scan(&sessionUser, &currentUser, &rolSuper, &rolCreateDB, &rolCreateRole, &isAPI, &isWorker, &isMigrator)
+	`).Scan(&sessionUser, &currentUser, &rolSuper, &rolCreateDB, &rolCreateRole, &rolReplication, &rolBypassRLS, &isAPI, &isWorker, &isMigrator)
 	if err != nil {
 		return fmt.Errorf("verify database identity: %w", err)
 	}
-	if rolSuper || rolCreateDB || rolCreateRole {
-		return fmt.Errorf("database identity %q has forbidden elevated privileges (super=%v createdb=%v createrole=%v)", sessionUser, rolSuper, rolCreateDB, rolCreateRole)
+	if sessionUser != currentUser {
+		return fmt.Errorf("unexpected role switch: session_user=%q current_user=%q", sessionUser, currentUser)
+	}
+	if rolSuper || rolCreateDB || rolCreateRole || rolReplication || rolBypassRLS {
+		return fmt.Errorf("database identity %q has forbidden elevated privileges (super=%v createdb=%v createrole=%v replication=%v bypassrls=%v)", sessionUser, rolSuper, rolCreateDB, rolCreateRole, rolReplication, rolBypassRLS)
 	}
 	switch expectedRole {
 	case "otsoc_api_role":

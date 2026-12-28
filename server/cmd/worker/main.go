@@ -40,6 +40,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("Database Init Error: %v", err)
 	}
+	if err := config.VerifyDatabaseIdentity(ctxInit, dbpool, "otsoc_worker_role", cfg.DatabaseRoleSeparationRequired); err != nil {
+		log.Fatalf("Database Identity Verification Error: %v", err)
+	}
 	defer dbpool.Close()
 
 	qKey, err := config.ParseQuarantineEncryptionKey(cfg.QuarantineEncryptionKey)
