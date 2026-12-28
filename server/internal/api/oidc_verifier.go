@@ -143,11 +143,11 @@ func (v *OIDCVerifier) VerifyAccessToken(ctx context.Context, token string) (*Ve
 		return nil, fmt.Errorf("decode claims: %w", err)
 	}
 	var claims struct {
-		Iss string `json:"iss"`
-		Sub string `json:"sub"`
-		Aud string `json:"aud"`
-		Exp int64  `json:"exp"`
-		Nbf int64  `json:"nbf"`
+		Iss string          `json:"iss"`
+		Sub string          `json:"sub"`
+		Aud json.RawMessage `json:"aud"`
+		Exp int64           `json:"exp"`
+		Nbf int64           `json:"nbf"`
 	}
 	if err := json.Unmarshal(claimsBytes, &claims); err != nil {
 		return nil, fmt.Errorf("parse claims: %w", err)
@@ -155,7 +155,7 @@ func (v *OIDCVerifier) VerifyAccessToken(ctx context.Context, token string) (*Ve
 	if claims.Iss != v.Issuer || claims.Sub == "" {
 		return nil, fmt.Errorf("invalid issuer or subject")
 	}
-	if claims.Aud != v.Audience {
+	if !hasAudience(claims.Aud, v.Audience) {
 		return nil, fmt.Errorf("invalid audience")
 	}
 	now := time.Now().UTC()
@@ -166,4 +166,23 @@ func (v *OIDCVerifier) VerifyAccessToken(ctx context.Context, token string) (*Ve
 		return nil, fmt.Errorf("token not yet valid")
 	}
 	return &VerifiedTokenClaims{Issuer: claims.Iss, Subject: claims.Sub}, nil
+}
+
+func hasAudience(raw json.RawMessage, expected string) bool {
+	if expected == "" || len(raw) == 0 {
+		return false
+	}
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		return single == expected
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil {
+		for _, a := range list {
+			if a == expected {
+				return true
+			}
+		}
+	}
+	return false
 }
