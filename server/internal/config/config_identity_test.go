@@ -4,7 +4,29 @@ import (
 	"context"
 	"os"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+func assertRoleMembership(t *testing.T, pool *pgxpool.Pool, expectedUser, targetRole string, expectedUsage, expectedMember bool) {
+	t.Helper()
+	var sessionUser string
+	var gotUsage, gotMember bool
+	err := pool.QueryRow(context.Background(),
+		`SELECT session_user::text, pg_has_role(session_user, $1, 'USAGE'), pg_has_role(session_user, $1, 'MEMBER')`,
+		targetRole,
+	).Scan(&sessionUser, &gotUsage, &gotMember)
+	if err != nil {
+		t.Fatalf("query role membership for %q on %q: %v", expectedUser, targetRole, err)
+	}
+	if sessionUser != expectedUser {
+		t.Fatalf("expected session_user=%q, got %q", expectedUser, sessionUser)
+	}
+	if gotUsage != expectedUsage || gotMember != expectedMember {
+		t.Fatalf("role %q for %q: got USAGE=%v MEMBER=%v, want USAGE=%v MEMBER=%v",
+			targetRole, expectedUser, gotUsage, gotMember, expectedUsage, expectedMember)
+	}
+}
 
 func TestVerifyDatabaseIdentity_DisabledAndNilPool(t *testing.T) {
 	ctx := context.Background()
@@ -33,12 +55,16 @@ func TestVerifyDatabaseIdentity_LivePostgres(t *testing.T) {
 		t.Fatalf("InitDatabase api: %v", err)
 	}
 	defer apiPool.Close()
+	assertRoleMembership(t, apiPool, "otsoc_api_login", "otsoc_api_role", true, true)
+	assertRoleMembership(t, apiPool, "otsoc_api_login", "otsoc_worker_role", false, false)
 
 	workerPool, err := InitDatabase(ctx, workerDSN)
 	if err != nil {
 		t.Fatalf("InitDatabase worker: %v", err)
 	}
 	defer workerPool.Close()
+	assertRoleMembership(t, workerPool, "otsoc_worker_login", "otsoc_worker_role", true, true)
+	assertRoleMembership(t, workerPool, "otsoc_worker_login", "otsoc_api_role", false, false)
 
 	if err := VerifyDatabaseIdentity(ctx, apiPool, "otsoc_api_role", true); err != nil {
 		t.Fatalf("valid api identity failed: %v", err)
@@ -58,6 +84,9 @@ func TestVerifyDatabaseIdentity_LivePostgres(t *testing.T) {
 		t.Fatalf("InitDatabase apiNonInherit: %v", err)
 	}
 	defer apiNIPool.Close()
+	assertRoleMembership(t, apiNIPool, "otsoc_api_noninherit_worker", "otsoc_api_role", true, true)
+	assertRoleMembership(t, apiNIPool, "otsoc_api_noninherit_worker", "otsoc_worker_role", false, true)
+	assertRoleMembership(t, apiNIPool, "otsoc_api_noninherit_worker", "otsoc_migrator_role", false, false)
 	if err := VerifyDatabaseIdentity(ctx, apiNIPool, "otsoc_api_role", true); err == nil {
 		t.Fatal("expected api identity with INHERIT FALSE worker membership to be rejected")
 	}
@@ -67,6 +96,9 @@ func TestVerifyDatabaseIdentity_LivePostgres(t *testing.T) {
 		t.Fatalf("InitDatabase workerNonInherit: %v", err)
 	}
 	defer workerNIPool.Close()
+	assertRoleMembership(t, workerNIPool, "otsoc_worker_noninherit_api", "otsoc_worker_role", true, true)
+	assertRoleMembership(t, workerNIPool, "otsoc_worker_noninherit_api", "otsoc_api_role", false, true)
+	assertRoleMembership(t, workerNIPool, "otsoc_worker_noninherit_api", "otsoc_migrator_role", false, false)
 	if err := VerifyDatabaseIdentity(ctx, workerNIPool, "otsoc_worker_role", true); err == nil {
 		t.Fatal("expected worker identity with INHERIT FALSE api membership to be rejected")
 	}
