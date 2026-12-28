@@ -570,7 +570,10 @@ func TestAudit_SupervisorProcessResourceOverhead(t *testing.T) {
 	// Trigger recovery timer
 	cpuSim.Store(1000)
 	recStart := time.Now()
-	recDeadline := time.After(2 * time.Second)
+	// Autonomous recovery without a new trigger can wait up to SupervisoryCeiling (2s)
+	// before evaluating the lowered CPU, then schedule RecoveryDuration (30ms) +
+	// supervisor cushion (up to 25ms) + scheduling margin.
+	recDeadline := time.After(2*time.Second + 30*time.Millisecond + 25*time.Millisecond + 500*time.Millisecond)
 	for simGov.CurrentState() != StateNormal {
 		select {
 		case <-stepCh:
@@ -581,6 +584,10 @@ func TestAudit_SupervisorProcessResourceOverhead(t *testing.T) {
 	}
 	recDur := time.Since(recStart)
 	recStats := simSup.Stats()
+	if recStats.RecoveryTimersFired < 1 {
+		_ = simSup.Stop()
+		t.Fatalf("expected RecoveryTimersFired >= 1, got %+v", recStats)
+	}
 	_ = simSup.Stop()
 
 	stats := sup.Stats()
