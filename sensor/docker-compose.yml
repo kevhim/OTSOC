@@ -1,0 +1,21 @@
+# Phase 6 P6.1 — Isolated Offline Passive OT Sensor Engines
+# Safety: network_mode: none, read-only PCAP input, no host ports, no NET_RAW/NET_ADMIN.
+
+services:
+  zeek-offline:
+    image: zeek/zeek:6.0
+    container_name: otsoc_sensor_zeek_offline
+    network_mode: none
+    volumes:
+      - ../lab/artifacts/pcap:/pcap:ro
+      - ./output/zeek:/output
+    entrypoint: ["zeek"]
+
+  suricata-offline:
+    image: jasonish/suricata:7.0
+    container_name: otsoc_sensor_suricata_offline
+    network_mode: none
+    volumes:
+      - ../lab/artifacts/pcap:/pcap:ro
+      - ./output/suricata:/output
+    entrypoint: ["suricata"]

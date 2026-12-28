@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
+from ews_client import run_planned_maintenance
 from pymodbus.client import ModbusTcpClient
 
 SIMULATOR_VERSION = "pymodbus-3.7.4-p5.3"
@@ -149,8 +150,13 @@ def run_scenario(
 
         elif scenario_id == "S5-A4":
             maint_window = os.getenv("MAINT_WINDOW_ACTIVE", "false").lower() == "true"
-            observed = {"asset": "ews-sim", "maint_window_active": maint_window, "action": "refused_out_of_window"}
-            assertions["out_of_window_refused"] = not maint_window
+            refused = False
+            try:
+                run_planned_maintenance(ctrl_host, port, new_setpoint_pressure=1300, maintenance_window_active=maint_window)
+            except PermissionError:
+                refused = True
+            observed = {"asset": "ews-sim", "maint_window_active": maint_window, "action": "refused_out_of_window", "refused_by_policy": refused}
+            assertions["out_of_window_refused"] = refused
 
         elif scenario_id == "S5-A5":
             if simulate_zone_block:
