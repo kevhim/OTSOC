@@ -2,7 +2,7 @@ name: RedCyberFox CI
 
 on:
   push:
-    branches: [ main, "fix/*", "feature/*" ]
+    branches: [ main, "fix/*", "feature/*", "phase12/**" ]
   pull_request:
     branches: [ main ]
 

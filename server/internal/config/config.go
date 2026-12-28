@@ -13,22 +13,22 @@ import (
 )
 
 type Config struct {
-	APIAddr                  string
-	HealthAddr               string
-	TLSCertFile              string
-	TLSKeyFile               string
-	TLSClientCAFile          string
-	AllowInsecureLoopback    bool
-	OIDCIssuer               string
-	OIDCAudience             string
-	OIDCJWKSURL              string
-	ValkeyAddr               string
-	DatabaseURL              string
+	APIAddr                        string
+	HealthAddr                     string
+	TLSCertFile                    string
+	TLSKeyFile                     string
+	TLSClientCAFile                string
+	AllowInsecureLoopback          bool
+	OIDCIssuer                     string
+	OIDCAudience                   string
+	OIDCJWKSURL                    string
+	ValkeyAddr                     string
+	DatabaseURL                    string
 	APIDatabaseURL                 string
 	WorkerDatabaseURL              string
 	DatabaseRoleSeparationRequired bool
 	QuarantineEncryptionKey        string
-	RequireQuarantineEncrypt bool
+	RequireQuarantineEncrypt       bool
 }
 
 func LoadConfig() Config {
@@ -46,22 +46,22 @@ func LoadConfig() Config {
 	}
 
 	cfg := Config{
-		APIAddr:                  os.Getenv("API_ADDR"),
-		HealthAddr:               os.Getenv("API_HEALTH_ADDR"),
-		TLSCertFile:              os.Getenv("API_TLS_CERT_FILE"),
-		TLSKeyFile:               os.Getenv("API_TLS_KEY_FILE"),
-		TLSClientCAFile:          os.Getenv("API_TLS_CLIENT_CA_FILE"),
-		AllowInsecureLoopback:    os.Getenv("API_ALLOW_INSECURE_LOOPBACK") == "true",
-		OIDCIssuer:               os.Getenv("API_OIDC_ISSUER"),
-		OIDCAudience:             os.Getenv("API_OIDC_AUDIENCE"),
-		OIDCJWKSURL:              os.Getenv("API_OIDC_JWKS_URL"),
+		APIAddr:                        os.Getenv("API_ADDR"),
+		HealthAddr:                     os.Getenv("API_HEALTH_ADDR"),
+		TLSCertFile:                    os.Getenv("API_TLS_CERT_FILE"),
+		TLSKeyFile:                     os.Getenv("API_TLS_KEY_FILE"),
+		TLSClientCAFile:                os.Getenv("API_TLS_CLIENT_CA_FILE"),
+		AllowInsecureLoopback:          os.Getenv("API_ALLOW_INSECURE_LOOPBACK") == "true",
+		OIDCIssuer:                     os.Getenv("API_OIDC_ISSUER"),
+		OIDCAudience:                   os.Getenv("API_OIDC_AUDIENCE"),
+		OIDCJWKSURL:                    os.Getenv("API_OIDC_JWKS_URL"),
 		ValkeyAddr:                     os.Getenv("VALKEY_ADDR"),
 		APIDatabaseURL:                 apiDB,
 		WorkerDatabaseURL:              workerDB,
 		DatabaseRoleSeparationRequired: roleSepReq,
-		DatabaseURL:              os.Getenv("DATABASE_URL"),
-		QuarantineEncryptionKey:  strings.TrimSpace(os.Getenv("QUARANTINE_ENCRYPTION_KEY")),
-		RequireQuarantineEncrypt: reqEnc,
+		DatabaseURL:                    os.Getenv("DATABASE_URL"),
+		QuarantineEncryptionKey:        strings.TrimSpace(os.Getenv("QUARANTINE_ENCRYPTION_KEY")),
+		RequireQuarantineEncrypt:       reqEnc,
 	}
 
 	// Default to loopback so unauthenticated pre-Phase-9 endpoints are never bound
@@ -198,6 +198,23 @@ func VerifyDatabaseIdentity(ctx context.Context, pool *pgxpool.Pool, expectedRol
 	}
 	if rolSuper || rolCreateDB || rolCreateRole || rolReplication || rolBypassRLS {
 		return fmt.Errorf("database identity %q has forbidden elevated privileges (super=%v createdb=%v createrole=%v replication=%v bypassrls=%v)", sessionUser, rolSuper, rolCreateDB, rolCreateRole, rolReplication, rolBypassRLS)
+	}
+	var hasDangerousPredefined bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_roles
+			WHERE rolname IN (
+				'pg_read_all_data', 'pg_write_all_data',
+				'pg_read_server_files', 'pg_write_server_files',
+				'pg_execute_server_program', 'pg_monitor', 'pg_signal_backend'
+			)
+			AND pg_has_role(session_user, rolname, 'MEMBER')
+		)
+	`).Scan(&hasDangerousPredefined); err != nil {
+		return fmt.Errorf("verify predefined role membership: %w", err)
+	}
+	if hasDangerousPredefined {
+		return fmt.Errorf("database identity %q has forbidden predefined PostgreSQL role membership", sessionUser)
 	}
 	switch expectedRole {
 	case "otsoc_api_role":
