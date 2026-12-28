@@ -24,6 +24,8 @@ type Config struct {
 	OIDCJWKSURL              string
 	ValkeyAddr               string
 	DatabaseURL              string
+	APIDatabaseURL           string
+	WorkerDatabaseURL        string
 	QuarantineEncryptionKey  string
 	RequireQuarantineEncrypt bool
 }
@@ -43,6 +45,8 @@ func LoadConfig() Config {
 		OIDCAudience:             os.Getenv("API_OIDC_AUDIENCE"),
 		OIDCJWKSURL:              os.Getenv("API_OIDC_JWKS_URL"),
 		ValkeyAddr:               os.Getenv("VALKEY_ADDR"),
+		APIDatabaseURL:           firstNonEmpty(os.Getenv("API_DATABASE_URL"), os.Getenv("DATABASE_URL")),
+		WorkerDatabaseURL:        firstNonEmpty(os.Getenv("WORKER_DATABASE_URL"), os.Getenv("DATABASE_URL")),
 		DatabaseURL:              os.Getenv("DATABASE_URL"),
 		QuarantineEncryptionKey:  strings.TrimSpace(os.Getenv("QUARANTINE_ENCRYPTION_KEY")),
 		RequireQuarantineEncrypt: reqEnc,
@@ -108,4 +112,13 @@ func InitDatabase(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	}
 
 	return dbpool, nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }

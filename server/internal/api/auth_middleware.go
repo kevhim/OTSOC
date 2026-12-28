@@ -88,8 +88,8 @@ func AgentAuthMiddleware(store AgentAuthenticator, next http.Handler) http.Handl
 	})
 }
 
-// RequireOperatorOnly fails closed until operator authentication is implemented:
-// it rejects authenticated agent principals with 403 and unauthenticated requests with 401.
+// RequireOperatorOnly is the fail-closed fallback used when OIDC operator authentication
+// is not configured: it rejects authenticated agent principals with 403 and other requests with 401.
 func RequireOperatorOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, isAgent := AgentPrincipalFromContext(r.Context()); isAgent {
