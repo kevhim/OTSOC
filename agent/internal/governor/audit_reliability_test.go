@@ -567,13 +567,11 @@ func TestAudit_SupervisorProcessResourceOverhead(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	emergStats := simSup.Stats()
-	// Trigger recovery timer
+	// Trigger event-driven recovery explicitly after clearing CPU pressure
 	cpuSim.Store(1000)
 	recStart := time.Now()
-	// Autonomous recovery without a new trigger can wait up to SupervisoryCeiling (2s)
-	// before evaluating the lowered CPU, then schedule RecoveryDuration (30ms) +
-	// supervisor cushion (up to 25ms) + scheduling margin.
-	recDeadline := time.After(2*time.Second + 30*time.Millisecond + 25*time.Millisecond + 500*time.Millisecond)
+	simSup.TryTrigger("pressure_cleared", true)
+	recDeadline := time.After(2 * time.Second)
 	for simGov.CurrentState() != StateNormal {
 		select {
 		case <-stepCh:
@@ -601,6 +599,57 @@ func TestAudit_SupervisorProcessResourceOverhead(t *testing.T) {
 	if stats.StepsExecuted > 1 {
 		t.Fatalf("expected cooldown/coalescing to bound steps <= 1 during 2s idle + 100ms burst, got %d", stats.StepsExecuted)
 	}
+}
+
+func TestAudit_SupervisorAutonomousRecoveryWithoutTrigger(t *testing.T) {
+	var cpuSim atomic.Int64
+	cpuSim.Store(9500)
+	simProv := &scriptableProvider{
+		cpuFn: func(ctx context.Context) (ValidFloat64, time.Time, error) {
+			return ValidFloat64{Valid: true, Value: float64(cpuSim.Load()) / 100.0}, time.Now(), nil
+		},
+	}
+	simSup, simGov, _, stepCh := newTestSupervisorHarness(t, simProv, SupervisorConfig{
+		NormalCooldown:          20 * time.Millisecond,
+		EmergencyBypassCooldown: 20 * time.Millisecond,
+		SupervisoryCeiling:      120 * time.Millisecond,
+		RecoveryDuration:        30 * time.Millisecond,
+	}, 30*time.Millisecond, nil)
+	simCtx, simCancel := context.WithCancel(context.Background())
+	defer simCancel()
+	if err := simSup.Start(simCtx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = simSup.Stop() }()
+
+	// Prime once with elevated CPU; no urgent retries are queued.
+	simSup.TryTrigger("elevated_cpu", false)
+	<-stepCh
+
+	// Clear CPU pressure and do NOT call TryTrigger; recovery must happen via supervisory ceiling.
+	cpuSim.Store(1000)
+	recStart := time.Now()
+	recDeadline := time.After(2 * time.Second)
+	for simGov.CurrentState() != StateNormal {
+		select {
+		case <-stepCh:
+		case <-recDeadline:
+			t.Fatalf("autonomous recovery timed out; state=%v stats=%+v", simGov.CurrentState(), simSup.Stats())
+		}
+	}
+	recDur := time.Since(recStart)
+	stats := simSup.Stats()
+	if stats.SupervisoryBeats < 1 {
+		t.Fatalf("expected SupervisoryBeats >= 1, got %+v", stats)
+	}
+	if stats.RecoveryTimersFired < 1 {
+		t.Fatalf("expected RecoveryTimersFired >= 1, got %+v", stats)
+	}
+	if simGov.CurrentState() != StateNormal {
+		t.Fatalf("expected StateNormal, got %v", simGov.CurrentState())
+	}
+	t.Logf("Autonomous recovery without trigger: recDur=%v supervisoryBeats=%d recoveryTimersFired=%d steps=%d",
+		recDur, stats.SupervisoryBeats, stats.RecoveryTimersFired, stats.StepsExecuted)
 }
 
 func TestAudit_StepBudgetWarningAndStopFailStopPolicy(t *testing.T) {
