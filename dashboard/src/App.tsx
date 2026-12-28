@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { fetchTenantData } from './tenant_query.ts'
+import { OTContextPanel } from './OTContextPanel.tsx'
 
 interface Event {
   event_id: string
@@ -175,6 +176,10 @@ function App() {
             </tbody>
           </table>
         </div>
+      </div>
+      <div style={{ marginTop: '2rem' }}>
+        <h2>OT Context Engine</h2>
+        <OTContextPanel apiBase={apiBase} tenantId={tenantId} />
       </div>
     </div>
   )
