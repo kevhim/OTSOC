@@ -1,0 +1,9 @@
+# Phase 9 Security Finding Register
+
+| Finding ID | Component | Severity | Description | Evidence / Verification | Remediation | Status | Remaining Risk |
+|---|---|---|---|---|---|---|---|
+| **P9-F01** | `server/cmd/api/main.go` | Medium | `SecurityHeadersMiddleware` was not wired into the production `http.Server` handler | Inspected `server/cmd/api/main.go:128` | Wired `Handler: api.SecurityHeadersMiddleware(mux)`; verified with `TestSecurityHeadersMiddleware` | **FIXED** | None |
+| **P9-F02** | `server/internal/api/ot_context_write.go`, `correlation_risk.go` | Medium | OT write handlers lacked `http.MaxBytesReader` / returned `400` instead of `413` on oversized JSON | Inspected handlers & `TestOTWrite_OversizedBodyRejected` | Added `decodeBoundedJSON` (`64 KiB` limit, returns `413`) | **FIXED** | None |
+| **P9-F03** | `server/internal/db`, `server/cmd/api` | Low | Single database role (`root`) used in local dev/CI rather than separate least-privilege app/migration roles | Inspected `DATABASE_URL` in local & CI configs | Documented for production deployment runbook (separate migration vs runtime DB roles) | **ACCEPTED WITH JUSTIFICATION** | Deployment-time prerequisite |
+| **P9-F04** | `agent/cmd/otsensor`, `server/internal/api` | Low | mTLS certificate rotation is manual; revocation is checked at connection/auth time via `agent_certificates.status` (no live CRL/OCSP stapling) | Inspected `auth_middleware.go` & `agent_certificates` schema | Documented as manual rotation + DB-backed revocation check on handshake/auth | **ACCEPTED WITH JUSTIFICATION** | Operational procedure |
+| **P9-F05** | `dashboard/` (`vite`, `source-map-js`) | Critical/High (dev) | `npm audit` reported `vite` 8.2.0–8.2.4 and `source-map-js` 1.0.0–1.2.1 advisories | `npm.cmd audit` exited 1 | Ran `npm.cmd audit fix` (upgraded `vite` to `8.4.6`); `npm.cmd audit` now reports `0 vulnerabilities` (exit 0) | **FIXED** | None |
