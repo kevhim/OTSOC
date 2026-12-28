@@ -18,18 +18,40 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
+      - name: Install YARA-X C API (v1.20.0)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends pkg-config build-essential
+          cargo install cargo-c --locked
+          git clone --depth 1 --branch v1.20.0 https://github.com/VirusTotal/yara-x.git /tmp/yara-x
+          cd /tmp/yara-x && cargo cinstall -p yara-x-capi --release --prefix="$HOME/yara-x-env"
+          PC_DIR=$(dirname "$(find "$HOME/yara-x-env" -name yara_x_capi.pc | head -n 1)")
+          LIB_DIR=$(dirname "$(find "$HOME/yara-x-env" -name 'libyara_x_capi.so*' | head -n 1)")
+          echo "PKG_CONFIG_PATH=$PC_DIR" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$LIB_DIR" >> "$GITHUB_ENV"
+          echo "CGO_ENABLED=1" >> "$GITHUB_ENV"
+      - name: Verify YARA-X pkg-config
+        run: |
+          pkg-config --modversion yara_x_capi
+          pkg-config --cflags yara_x_capi
+          pkg-config --libs yara_x_capi
       - name: Install govulncheck
         run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
-      - name: Run govulncheck
+      - name: Run govulncheck (default and yara_x)
         run: |
           mkdir -p artifacts/security
-          govulncheck -format json ./... > artifacts/security/govulncheck.json || true
-          govulncheck ./...
+          set +e
+          govulncheck -format json ./... > artifacts/security/govulncheck-default.json
+          RC_DEF=$?
+          govulncheck -tags yara_x -format json ./... > artifacts/security/govulncheck-yarax.json
+          RC_YAX=$?
+          set -e
+          echo "govulncheck default_exit=$RC_DEF yarax_exit=$RC_YAX"
+          if [ "$RC_DEF" -ne 0 ] || [ "$RC_YAX" -ne 0 ]; then exit 1; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: govulncheck-report
-          path: artifacts/security/govulncheck.json
+          name: govulncheck-reports
+          path: artifacts/security/govulncheck-*.json
 
   pip-audit:
     name: Python Dependency Scan (pip-audit)
@@ -44,10 +66,14 @@ jobs:
       - name: Run pip-audit on PLC and Sim requirements
         run: |
           mkdir -p artifacts/security
-          pip-audit -r lab/plc/requirements.txt -f json -o artifacts/security/pip-audit-plc.json || true
-          pip-audit -r lab/sim/requirements.txt -f json -o artifacts/security/pip-audit-sim.json || true
-          pip-audit -r lab/plc/requirements.txt
-          pip-audit -r lab/sim/requirements.txt
+          set +e
+          pip-audit -r lab/plc/requirements.txt -f json -o artifacts/security/pip-audit-plc.json
+          RC_PLC=$?
+          pip-audit -r lab/sim/requirements.txt -f json -o artifacts/security/pip-audit-sim.json
+          RC_SIM=$?
+          set -e
+          echo "pip-audit plc_exit=$RC_PLC sim_exit=$RC_SIM"
+          if [ "$RC_PLC" -ne 0 ] || [ "$RC_SIM" -ne 0 ]; then exit 1; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -64,6 +90,7 @@ jobs:
       - name: Run Trivy filesystem scan # aquasecurity/trivy-action v0.36.0
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
+          version: "v0.77.0"
           scan-type: "fs"
           scan-ref: "."
           scanners: "vuln,misconfig,secret"

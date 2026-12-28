@@ -7,6 +7,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY plc_server.py .
 
+RUN addgroup --system --gid 10001 otsoc && adduser --system --uid 10001 --ingroup otsoc otsoc && chown -R 10001:10001 /app
+USER 10001:10001
+
 ENV PYTHONUNBUFFERED=1 \
     PLC_HOST=0.0.0.0 \
     PLC_PORT=5020
