@@ -14,6 +14,7 @@
 - **Governor Recovery Test Design:** `TestAudit_SupervisorProcessResourceOverhead` (event-triggered via `TryTrigger("pressure_cleared", true)`) and `TestAudit_SupervisorAutonomousRecoveryWithoutTrigger` (autonomous `SupervisoryCeiling` = `120ms`, `RecoveryDuration` = `30ms`, no `TryTrigger` after clearing pressure) are separated so neither relies on incidental pending urgent retries.
 
 ## Latest Verified CI Evidence
+- **Commit `45bc73c` (PR #11):** Main CI `#111` (`52349546052`) **PASS**, Supply-Chain `#19` (`52349546107`) **PASS**, PR Main CI `#112` (`52357688050`) **PASS**, PR Supply-Chain `#20` (`52357688020`) **PASS**.
 - **Commit `053f3d8`:** Main CI `#108` (`52284857238`) **PASS** (`Step 16` in `7m 55s`); Supply-Chain `#16` (`52284857136`) **PASS** (`GATE-04 = PASS`).
 - **Commit `99f9cd6` (Draft PR #10):** Main CI `#110` (`52305183303`) **PASS**; Supply-Chain `#18` (`52305183260`) **PASS**.
 
