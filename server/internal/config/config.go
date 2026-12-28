@@ -174,7 +174,7 @@ func VerifyDatabaseIdentity(ctx context.Context, pool *pgxpool.Pool, expectedRol
 	}
 	var sessionUser, currentUser string
 	var rolSuper, rolCreateDB, rolCreateRole, rolReplication, rolBypassRLS bool
-	var isAPI, isWorker, isMigrator bool
+	var isAPIUsage, isWorkerUsage, isAPIMember, isWorkerMember, isMigratorMember bool
 	err := pool.QueryRow(ctx, `
 		SELECT
 			session_user,
@@ -186,10 +186,12 @@ func VerifyDatabaseIdentity(ctx context.Context, pool *pgxpool.Pool, expectedRol
 			rolbypassrls,
 			pg_has_role(session_user, 'otsoc_api_role', 'USAGE'),
 			pg_has_role(session_user, 'otsoc_worker_role', 'USAGE'),
+			pg_has_role(session_user, 'otsoc_api_role', 'MEMBER'),
+			pg_has_role(session_user, 'otsoc_worker_role', 'MEMBER'),
 			pg_has_role(session_user, 'otsoc_migrator_role', 'MEMBER')
 		FROM pg_roles
 		WHERE rolname = session_user
-	`).Scan(&sessionUser, &currentUser, &rolSuper, &rolCreateDB, &rolCreateRole, &rolReplication, &rolBypassRLS, &isAPI, &isWorker, &isMigrator)
+	`).Scan(&sessionUser, &currentUser, &rolSuper, &rolCreateDB, &rolCreateRole, &rolReplication, &rolBypassRLS, &isAPIUsage, &isWorkerUsage, &isAPIMember, &isWorkerMember, &isMigratorMember)
 	if err != nil {
 		return fmt.Errorf("verify database identity: %w", err)
 	}
@@ -222,12 +224,12 @@ func VerifyDatabaseIdentity(ctx context.Context, pool *pgxpool.Pool, expectedRol
 	}
 	switch expectedRole {
 	case "otsoc_api_role":
-		if !isAPI || isWorker || isMigrator {
-			return fmt.Errorf("database identity %q must be member of otsoc_api_role only (api=%v worker=%v migrator=%v)", sessionUser, isAPI, isWorker, isMigrator)
+		if !isAPIUsage || isWorkerMember || isMigratorMember {
+			return fmt.Errorf("database identity %q must have USAGE on otsoc_api_role and no MEMBER in worker/migrator (api_usage=%v worker_member=%v migrator_member=%v)", sessionUser, isAPIUsage, isWorkerMember, isMigratorMember)
 		}
 	case "otsoc_worker_role":
-		if !isWorker || isAPI || isMigrator {
-			return fmt.Errorf("database identity %q must be member of otsoc_worker_role only (api=%v worker=%v migrator=%v)", sessionUser, isAPI, isWorker, isMigrator)
+		if !isWorkerUsage || isAPIMember || isMigratorMember {
+			return fmt.Errorf("database identity %q must have USAGE on otsoc_worker_role and no MEMBER in api/migrator (worker_usage=%v api_member=%v migrator_member=%v)", sessionUser, isWorkerUsage, isAPIMember, isMigratorMember)
 		}
 	default:
 		return fmt.Errorf("unknown expected database role %q", expectedRole)

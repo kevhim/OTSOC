@@ -115,9 +115,11 @@ jobs:
           ADMIN_DATABASE_URL: "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable"
         run: |
           psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f deployments/postgres/001_least_privilege_roles.sql
-          psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otsoc_api_login') THEN CREATE USER otsoc_api_login WITH PASSWORD 'ci_api_pass' IN ROLE otsoc_api_role; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otsoc_worker_login') THEN CREATE USER otsoc_worker_login WITH PASSWORD 'ci_worker_pass' IN ROLE otsoc_worker_role; END IF; END \$\$;"
+          psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otsoc_api_login') THEN CREATE USER otsoc_api_login WITH PASSWORD 'ci_api_pass' IN ROLE otsoc_api_role; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otsoc_worker_login') THEN CREATE USER otsoc_worker_login WITH PASSWORD 'ci_worker_pass' IN ROLE otsoc_worker_role; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otsoc_api_noninherit_worker') THEN CREATE USER otsoc_api_noninherit_worker WITH PASSWORD 'ci_api_ni_pass'; GRANT otsoc_api_role TO otsoc_api_noninherit_worker WITH INHERIT TRUE; GRANT otsoc_worker_role TO otsoc_api_noninherit_worker WITH INHERIT FALSE; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otsoc_worker_noninherit_api') THEN CREATE USER otsoc_worker_noninherit_api WITH PASSWORD 'ci_worker_ni_pass'; GRANT otsoc_worker_role TO otsoc_worker_noninherit_api WITH INHERIT TRUE; GRANT otsoc_api_role TO otsoc_worker_noninherit_api WITH INHERIT FALSE; END IF; END \$\$;"
           export TEST_API_DATABASE_URL="postgres://otsoc_api_login:ci_api_pass@localhost:5433/redcyberfox?sslmode=disable"
           export TEST_WORKER_DATABASE_URL="postgres://otsoc_worker_login:ci_worker_pass@localhost:5433/redcyberfox?sslmode=disable"
+          export TEST_API_NONINHERIT_WORKER_DATABASE_URL="postgres://otsoc_api_noninherit_worker:ci_api_ni_pass@localhost:5433/redcyberfox?sslmode=disable"
+          export TEST_WORKER_NONINHERIT_API_DATABASE_URL="postgres://otsoc_worker_noninherit_api:ci_worker_ni_pass@localhost:5433/redcyberfox?sslmode=disable"
           export GATE07_CI=true
           go test -v -count=1 ./server/internal/config/... -run TestVerifyDatabaseIdentity
 
