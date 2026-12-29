@@ -20,3 +20,17 @@
 
 ## 4. Remaining External Deployment Prerequisites
 - Provisioning `otsoc_api_login`, `otsoc_worker_login`, and `otsoc_migrator_login` with secret-managed credentials in the target pilot PostgreSQL instance (`GATE-07` remains **EXTERNAL BLOCKED** until deployed).
+
+## 5. Ten-Identity Live PostgreSQL 16 Coverage Matrix
+| Login Identity | Expected Role | Direct Options (`INHERIT,SET,ADMIN`) | Additional Graph | Effective `USAGE,MEMBER,SET` | Verifier Outcome |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `otsoc_api_login` | `otsoc_api_role` | `true, false, false` | None | `true, true, false` | **PASS** |
+| `otsoc_worker_login` | `otsoc_worker_role` | `true, false, false` | None | `true, true, false` | **PASS** |
+| `otsoc_api_noninherit_worker` | `otsoc_api_role` | `true, false, false` | `otsoc_worker_role` (`false,false,false`) | Worker: `false, true, false` | **REJECT** (`otsoc_worker_role`) |
+| `otsoc_worker_noninherit_api` | `otsoc_worker_role` | `true, false, false` | `otsoc_api_role` (`false,false,false`) | API: `false, true, false` | **REJECT** (`otsoc_api_role`) |
+| `otsoc_api_custom_probe` | `otsoc_api_role` | `true, false, false` | `otsoc_custom_direct` (`false,false,true`), `otsoc_custom_mid` -> `otsoc_custom_leaf` (`false,false,false`) | Custom: `false, true, false` | **REJECT** (`otsoc_custom_*`) |
+| `otsoc_worker_predef_probe` | `otsoc_worker_role` | `true, false, false` | `pg_monitor` (`false,false,false`) -> `pg_read_all_stats` (`true,true,false`) | `pg_monitor`/`pg_read_all_stats`: `false, true, false` | **REJECT** (`pg_monitor`) |
+| `otsoc_api_owner_probe` | `otsoc_api_role` | `true, false, false` | Implicit `pg_database_owner` on `otsoc_gate07_owner_probe` | `pg_database_owner`: `true, true, ...` | **REJECT** (`pg_database_owner`) |
+| `otsoc_api_set_true` | `otsoc_api_role` | `true, true, false` | None | `true, true, true` | **REJECT** (`INHERIT=true SET=false ADMIN=false`) |
+| `otsoc_api_admin_true` | `otsoc_api_role` | `true, false, true` | None | `true, true, false` | **REJECT** (`INHERIT=true SET=false ADMIN=false`) |
+| `otsoc_api_noinherit` | `otsoc_api_role` | `false, false, false` | None | `false, true, false` | **REJECT** (`INHERIT=true SET=false ADMIN=false`) |
