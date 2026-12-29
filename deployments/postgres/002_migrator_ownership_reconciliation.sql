@@ -8,8 +8,6 @@ DECLARE
   app_tables text[] := ARRAY[
     'events',
     'alerts',
-    'agent_ingest_watermarks',
-    'agent_stream_generations',
     'detection_scan_statuses',
     'scan_status_conflicts',
     'ingestion_inbox',

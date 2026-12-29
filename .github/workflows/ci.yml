@@ -104,11 +104,45 @@ jobs:
             exit 1
           fi
 
-          for f in "${migration_files[@]}"; do
-            psql -v ON_ERROR_STOP=1 \
-              "postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable" \
-              -f "$f"
+          ADMIN_URL="postgres://root:development_password@localhost:5433/redcyberfox?sslmode=disable"
+          psql -v ON_ERROR_STOP=1 "$ADMIN_URL" -f deployments/postgres/000_migrator_role_bootstrap.sql
+          psql -v ON_ERROR_STOP=1 "$ADMIN_URL" -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otsoc_migrator_login') THEN CREATE USER otsoc_migrator_login WITH PASSWORD 'ci_mig_pass' NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS; END IF; GRANT otsoc_migrator_role TO otsoc_migrator_login WITH INHERIT FALSE, SET TRUE, ADMIN FALSE; GRANT CONNECT ON DATABASE redcyberfox TO otsoc_migrator_login; END \$\$;"
+          MIG_URL="postgres://otsoc_migrator_login:ci_mig_pass@localhost:5433/redcyberfox?sslmode=disable"
+          {
+            echo "SELECT 'BEFORE:' || session_user || ':' || current_user;"
+            echo "SET ROLE otsoc_migrator_role;"
+            echo "SELECT 'DURING:' || session_user || ':' || current_user;"
+            for f in "${migration_files[@]}"; do
+              cat "$f"
+              echo ""
+            done
+            echo "RESET ROLE;"
+            echo "SELECT 'AFTER:' || session_user || ':' || current_user;"
+          } | psql -v ON_ERROR_STOP=1 "$MIG_URL"
+          non_mig=$(psql -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_roles r ON r.oid=c.relowner WHERE n.nspname='public' AND c.relkind IN ('r','p','i','S') AND r.rolname <> 'otsoc_migrator_role';" "$ADMIN_URL")
+          echo "Fresh non-migrator-owned objects: $non_mig"
+          test "$non_mig" -eq 0
+          psql -v ON_ERROR_STOP=1 "$ADMIN_URL" -c "DROP DATABASE IF EXISTS otsoc_upg_ci; CREATE DATABASE otsoc_upg_ci;"
+          UPG_ADMIN_URL="postgres://root:development_password@localhost:5433/otsoc_upg_ci?sslmode=disable"
+          UPG_MIG_URL="postgres://otsoc_migrator_login:ci_mig_pass@localhost:5433/otsoc_upg_ci?sslmode=disable"
+          psql -v ON_ERROR_STOP=1 "$UPG_ADMIN_URL" -f deployments/postgres/000_migrator_role_bootstrap.sql
+          psql -v ON_ERROR_STOP=1 "$UPG_ADMIN_URL" -c "GRANT CONNECT ON DATABASE otsoc_upg_ci TO otsoc_migrator_login;"
+          for f in "${migration_files[@]:0:5}"; do
+            psql -v ON_ERROR_STOP=1 "$UPG_ADMIN_URL" -f "$f"
           done
+          psql -v ON_ERROR_STOP=1 "$UPG_ADMIN_URL" -f deployments/postgres/002_migrator_ownership_reconciliation.sql
+          {
+            echo "SET ROLE otsoc_migrator_role;"
+            for f in "${migration_files[@]:5}"; do
+              cat "$f"
+              echo ""
+            done
+            echo "RESET ROLE;"
+          } | psql -v ON_ERROR_STOP=1 "$UPG_MIG_URL"
+          upg_non_mig=$(psql -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_roles r ON r.oid=c.relowner WHERE n.nspname='public' AND c.relkind IN ('r','p','i','S') AND r.rolname <> 'otsoc_migrator_role';" "$UPG_ADMIN_URL")
+          echo "Upgrade non-migrator-owned objects: $upg_non_mig"
+          test "$upg_non_mig" -eq 0
+          psql -v ON_ERROR_STOP=1 "$ADMIN_URL" -c "DROP DATABASE IF EXISTS otsoc_upg_ci;"
 
       - name: GATE-07 Least-Privilege Identity Qualification
         env:
