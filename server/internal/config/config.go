@@ -72,9 +72,6 @@ func LoadConfig() Config {
 	if cfg.ValkeyAddr == "" {
 		cfg.ValkeyAddr = "localhost:6379"
 	}
-	if cfg.DatabaseURL == "" {
-		cfg.DatabaseURL = "postgres://root:development_password@localhost:5433/redcyberfox"
-	}
 
 	return cfg
 }
