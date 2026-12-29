@@ -122,11 +122,13 @@ jobs:
           non_mig=$(psql -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_roles r ON r.oid=c.relowner WHERE n.nspname='public' AND c.relkind IN ('r','p','i','S') AND r.rolname <> 'otsoc_migrator_role';" "$ADMIN_URL")
           echo "Fresh non-migrator-owned objects: $non_mig"
           test "$non_mig" -eq 0
-          psql -v ON_ERROR_STOP=1 "$ADMIN_URL" -c "DROP DATABASE IF EXISTS otsoc_upg_ci; CREATE DATABASE otsoc_upg_ci;"
+          psql -v ON_ERROR_STOP=1 "$ADMIN_URL" -c "DROP DATABASE IF EXISTS otsoc_upg_ci;"
+          psql -v ON_ERROR_STOP=1 "$ADMIN_URL" -c "CREATE DATABASE otsoc_upg_ci;"
           UPG_ADMIN_URL="postgres://root:development_password@localhost:5433/otsoc_upg_ci?sslmode=disable"
           UPG_MIG_URL="postgres://otsoc_migrator_login:ci_mig_pass@localhost:5433/otsoc_upg_ci?sslmode=disable"
           psql -v ON_ERROR_STOP=1 "$UPG_ADMIN_URL" -f deployments/postgres/000_migrator_role_bootstrap.sql
           psql -v ON_ERROR_STOP=1 "$UPG_ADMIN_URL" -c "GRANT CONNECT ON DATABASE otsoc_upg_ci TO otsoc_migrator_login;"
+          psql -v ON_ERROR_STOP=1 "$UPG_ADMIN_URL" -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otsoc_canary_owner') THEN CREATE ROLE otsoc_canary_owner NOLOGIN; END IF; END \$\$; CREATE TABLE public.canary_unrelated_tbl (id int); ALTER TABLE public.canary_unrelated_tbl OWNER TO otsoc_canary_owner;"
           for f in "${migration_files[@]:0:5}"; do
             psql -v ON_ERROR_STOP=1 "$UPG_ADMIN_URL" -f "$f"
           done
@@ -137,11 +139,18 @@ jobs:
               cat "$f"
               echo ""
             done
+            echo "CREATE TABLE public.acl_probe_tbl (id serial PRIMARY KEY);"
             echo "RESET ROLE;"
           } | psql -v ON_ERROR_STOP=1 "$UPG_MIG_URL"
-          upg_non_mig=$(psql -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_roles r ON r.oid=c.relowner WHERE n.nspname='public' AND c.relkind IN ('r','p','i','S') AND r.rolname <> 'otsoc_migrator_role';" "$UPG_ADMIN_URL")
-          echo "Upgrade non-migrator-owned objects: $upg_non_mig"
+          upg_non_mig=$(psql -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_roles r ON r.oid=c.relowner WHERE n.nspname='public' AND c.relkind IN ('r','p','i','S') AND c.relname NOT LIKE 'canary_unrelated_tbl%' AND r.rolname <> 'otsoc_migrator_role';" "$UPG_ADMIN_URL")
+          canary_owner=$(psql -tAc "SELECT tableowner FROM pg_tables WHERE schemaname='public' AND tablename='canary_unrelated_tbl';" "$UPG_ADMIN_URL")
+          pub_priv=$(psql -tAc "SELECT has_table_privilege('PUBLIC', 'public.acl_probe_tbl', 'SELECT');" "$UPG_ADMIN_URL")
+          mig_attrs=$(psql -tAc "SELECT rolcanlogin::text || ',' || rolinherit::text || ',' || rolsuper::text || ',' || rolcreatedb::text || ',' || rolcreaterole::text || ',' || rolreplication::text || ',' || rolbypassrls::text FROM pg_roles WHERE rolname='otsoc_migrator_login';" "$ADMIN_URL")
+          echo "Upgrade non-migrator-owned=$upg_non_mig canary_owner=$canary_owner pub_priv=$pub_priv mig_attrs=$mig_attrs"
           test "$upg_non_mig" -eq 0
+          test "$canary_owner" = "otsoc_canary_owner"
+          test "$pub_priv" = "f"
+          test "$mig_attrs" = "t,f,f,f,f,f,f"
           psql -v ON_ERROR_STOP=1 "$ADMIN_URL" -c "DROP DATABASE IF EXISTS otsoc_upg_ci;"
 
       - name: GATE-07 Least-Privilege Identity Qualification
