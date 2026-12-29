@@ -181,6 +181,9 @@ func TestMTLS_CertificateRotationAndRevocation_LivePostgres(t *testing.T) {
 	if code := doReq(certB); code != http.StatusOK {
 		t.Fatalf("expected 200 for active cert B, got %d", code)
 	}
+	if code := doReq(certA); code != http.StatusOK {
+		t.Fatalf("expected 200 for active cert A during overlap with cert B, got %d", code)
+	}
 	// 4. Revoke Cert A -> A rejected (401), B still 200
 	if err := store.RevokeAgentCertificate(ctx, fpA, "planned_rotation"); err != nil {
 		t.Fatalf("RevokeAgentCertificate A: %v", err)
