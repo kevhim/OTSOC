@@ -42,3 +42,12 @@ After substantial work:
 - **Run relevant tests before committing.**
 - **Report branch, commits, tests and working-tree state at task completion.**
 - **Do not use destructive Git commands to solve implementation problems.**
+
+## Loop Prevention
+
+- One task per PR with "Done when" first.
+- Run tests locally before pushing.
+- Never push while CI is running.
+- Max 2 CI fix pushes, then stop and report.
+- Never weaken or skip a test to get a pass.
+- No new gates, sub-phases, tests, or evidence documents unless explicitly requested.

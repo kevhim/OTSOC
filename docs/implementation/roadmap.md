@@ -36,8 +36,8 @@ This roadmap tracks the incremental delivery of the RedCyberFox OT SOC platform.
 - **Phase 9:** Security Hardening
 - **Phase 10:** Working Alpha
 - **Phase 11:** Intelligence / Search
-- **Phase 12:** Resilience / Pilot
-- **Phase 13:** Sector Expansion
+- **Phase 12:** Resilience / Pilot (PR #13 GATE-06 E2E & PR #14 DB config hardening merged; `GATE-01, 02, 03, 05, 06, 07, 09` **PENDING**)
+- **Phase 13:** Sector Expansion (**PAUSED**)
 
 ## GitHub Milestones / Phase Mapping
 
