@@ -2,6 +2,7 @@
 
 This directory contains crucial architectural and domain context for AI coding agents and human developers. Read the appropriate file before making architectural changes or when starting a new task in a specific domain.
 
+- **WORKSTREAM_COORDINATION.md**: Shared workstream coordination and decision log (branches, ownership, CI evidence, blockers, and next actions). Read FIRST before modifying project files.
 - **CURRENT_STATE.md**: The exact current state of the project, including current branch, completed features, known limitations, and forbidden components. Read first to understand where we are in the roadmap.
 - **EDGE_AGENT_CONTEXT.md**: Architectural invariants and durability contracts for the edge agent. Read when modifying agent initialization, storage logic, or event handling.
 - **EVENT_CONTEXT.md**: Semantics for canonical events, identities (event_id, seq_no), and grouping (tenant, site, asset). Read when modifying event schemas or deduplication logic.
