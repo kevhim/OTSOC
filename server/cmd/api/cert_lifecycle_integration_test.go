@@ -101,17 +101,21 @@ func TestMTLS_CertificateRotationAndRevocation_LivePostgres(t *testing.T) {
 	}
 	defer pool.Close()
 
-	agentID := "g6-rot-agent-01"
+	var rnd [6]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	agentID := "g6-rot-" + hex.EncodeToString(rnd[:])
 	tenantID := "g6-rot-tenant"
 	spiffe := "spiffe://redcyberfox/agent/" + agentID
 
-	_, _ = pool.Exec(ctx, `DELETE FROM agent_certificates WHERE agent_id = $1`, agentID)
-	_, _ = pool.Exec(ctx, `DELETE FROM agents WHERE agent_id = $1`, agentID)
-	if _, err := pool.Exec(ctx, `INSERT INTO agents (agent_id, tenant_id, status) VALUES ($1, $2, 'ACTIVE')`, agentID, tenantID); err != nil {
-		t.Fatalf("insert agent: %v", err)
+	sqlDB := stdlib.OpenDBFromPool(pool)
+	defer sqlDB.Close()
+	store := db.NewAgentRegistryStore(sqlDB)
+	if err := store.RegisterAgent(ctx, agentID, tenantID); err != nil {
+		t.Fatalf("RegisterAgent: %v", err)
 	}
 	defer func() {
-		_, _ = pool.Exec(ctx, `DELETE FROM agent_certificates WHERE agent_id = $1`, agentID)
 		_, _ = pool.Exec(ctx, `DELETE FROM agents WHERE agent_id = $1`, agentID)
 	}()
 
@@ -120,17 +124,15 @@ func TestMTLS_CertificateRotationAndRevocation_LivePostgres(t *testing.T) {
 	certA, fpA := mustGenSignedCert(t, caCert, caKey, 101, agentID, spiffe, false)
 	certB, fpB := mustGenSignedCert(t, caCert, caKey, 102, agentID, spiffe, false)
 	certUnreg, _ := mustGenSignedCert(t, caCert, caKey, 103, agentID, spiffe, false)
+	certExpired, fpExpired := mustGenSignedCert(t, caCert, caKey, 104, agentID, spiffe, false)
 
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO agent_certificates (agent_id, sha256_fingerprint, issuer_dn, serial_number, not_before, not_after, status)
-		VALUES ($1, $2, 'CN=otsoc-g6-test-ca', '101', NOW() - INTERVAL '1 hour', NOW() + INTERVAL '24 hours', 'ACTIVE')
-	`, agentID, fpA); err != nil {
-		t.Fatalf("register cert A: %v", err)
+	now := time.Now().UTC()
+	if _, err := store.RegisterAgentCertificate(ctx, agentID, fpA, "CN=otsoc-g6-test-ca", "101", now.Add(-time.Hour), now.Add(24*time.Hour)); err != nil {
+		t.Fatalf("RegisterAgentCertificate A: %v", err)
 	}
-
-	sqlDB := stdlib.OpenDBFromPool(pool)
-	defer sqlDB.Close()
-	store := db.NewAgentRegistryStore(sqlDB)
+	if _, err := store.RegisterAgentCertificate(ctx, agentID, fpExpired, "CN=otsoc-g6-test-ca", "104", now.Add(-2*time.Hour), now.Add(-time.Minute)); err != nil {
+		t.Fatalf("RegisterAgentCertificate expired: %v", err)
+	}
 	srv := httptest.NewUnstartedServer(api.AgentAuthMiddleware(store, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})))
@@ -165,27 +167,23 @@ func TestMTLS_CertificateRotationAndRevocation_LivePostgres(t *testing.T) {
 	if code := doReq(certA); code != http.StatusOK {
 		t.Fatalf("expected 200 for active cert A, got %d", code)
 	}
-	// 2. Unregistered cert rejected
+	// 2. Unregistered and registry-expired certs rejected (401)
 	if code := doReq(certUnreg); code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for unregistered cert, got %d", code)
 	}
+	if code := doReq(certExpired); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for registry-expired cert, got %d", code)
+	}
 	// 3. Register replacement Cert B (overlap) -> both A and B authenticate
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO agent_certificates (agent_id, sha256_fingerprint, issuer_dn, serial_number, not_before, not_after, status)
-		VALUES ($1, $2, 'CN=otsoc-g6-test-ca', '102', NOW() - INTERVAL '1 hour', NOW() + INTERVAL '24 hours', 'ACTIVE')
-	`, agentID, fpB); err != nil {
-		t.Fatalf("register cert B: %v", err)
+	if _, err := store.RegisterAgentCertificate(ctx, agentID, fpB, "CN=otsoc-g6-test-ca", "102", now.Add(-time.Hour), now.Add(24*time.Hour)); err != nil {
+		t.Fatalf("RegisterAgentCertificate B: %v", err)
 	}
 	if code := doReq(certB); code != http.StatusOK {
 		t.Fatalf("expected 200 for active cert B, got %d", code)
 	}
 	// 4. Revoke Cert A -> A rejected (401), B still 200
-	if _, err := pool.Exec(ctx, `
-		UPDATE agent_certificates
-		SET status = 'REVOKED', revoked_at = NOW(), revocation_reason = 'planned_rotation'
-		WHERE sha256_fingerprint = $1
-	`, fpA); err != nil {
-		t.Fatalf("revoke cert A: %v", err)
+	if err := store.RevokeAgentCertificate(ctx, fpA, "planned_rotation"); err != nil {
+		t.Fatalf("RevokeAgentCertificate A: %v", err)
 	}
 	if code := doReq(certA); code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for revoked cert A, got %d", code)
