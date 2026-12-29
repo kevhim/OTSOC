@@ -36,9 +36,15 @@ func main() {
 	defer rdb.Close()
 
 	// 2. Initialize PostgreSQL
-	dbpool, err := config.InitDatabase(ctx, cfg.DatabaseURL)
+	if err := cfg.ValidateAPIDatabaseConfig(); err != nil {
+		log.Fatalf("invalid API database configuration: %v", err)
+	}
+	dbpool, err := config.InitDatabase(ctx, cfg.APIDatabaseURL)
 	if err != nil {
 		log.Fatalf("Database Init Error: %v", err)
+	}
+	if err := config.VerifyDatabaseIdentity(ctx, dbpool, "otsoc_api_role", cfg.DatabaseRoleSeparationRequired); err != nil {
+		log.Fatalf("Database Identity Verification Error: %v", err)
 	}
 	defer dbpool.Close()
 

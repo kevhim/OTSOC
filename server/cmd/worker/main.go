@@ -33,9 +33,15 @@ func main() {
 	}
 
 	// 2. Initialize PostgreSQL
-	dbpool, err := config.InitDatabase(ctxInit, cfg.DatabaseURL)
+	if err := cfg.ValidateWorkerDatabaseConfig(); err != nil {
+		log.Fatalf("invalid worker database configuration: %v", err)
+	}
+	dbpool, err := config.InitDatabase(ctxInit, cfg.WorkerDatabaseURL)
 	if err != nil {
 		log.Fatalf("Database Init Error: %v", err)
+	}
+	if err := config.VerifyDatabaseIdentity(ctxInit, dbpool, "otsoc_worker_role", cfg.DatabaseRoleSeparationRequired); err != nil {
+		log.Fatalf("Database Identity Verification Error: %v", err)
 	}
 	defer dbpool.Close()
 
