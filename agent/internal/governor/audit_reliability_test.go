@@ -567,7 +567,7 @@ func TestAudit_SupervisorProcessResourceOverhead(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	emergStats := simSup.Stats()
-	// Trigger event-driven recovery explicitly after clearing CPU pressure
+	// Clearing pressure does not itself produce a supervisor sample; trigger recovery explicitly.
 	cpuSim.Store(1000)
 	recStart := time.Now()
 	simSup.TryTrigger("pressure_cleared", true)
