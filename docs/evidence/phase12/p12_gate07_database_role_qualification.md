@@ -4,7 +4,7 @@
 **PostgreSQL:** `PostgreSQL 16-alpine` (disposable qualification)
 
 ## 1. Role Architecture & Provisioning
-- `otsoc_migrator_role` (`NOLOGIN`): `USAGE, CREATE` on schema `public`; owns/applies migrations `001`–`012`.
+- `otsoc_migrator_role` (`NOLOGIN`): receives `USAGE, CREATE` on schema `public` from `001_least_privilege_roles.sql`. **Note:** CI currently applies `server/migrations/*.sql` as `root`; migrator-owned object lifecycle and default privileges remain **NOT YET QUALIFIED**.
 - `otsoc_api_role` (`NOLOGIN`): `USAGE` on `public` (no `CREATE`), `SELECT` on operational/OT/intelligence/audit/registry tables, `INSERT` on `ingestion_inbox`, `detection_scan_statuses`, `scan_status_conflicts`, `ot_operator_audit`, `UPDATE` on `ot_assets`, `ot_conduits`, `ot_zone_assignments`, `ot_incidents`, `detection_scan_statuses`, `USAGE, SELECT` on `ingestion_inbox_id_seq`.
 - `otsoc_worker_role` (`NOLOGIN`): `USAGE` on `public` (no `CREATE`, no `operators`/`operator_identities` write), `SELECT, UPDATE` on `ingestion_inbox`, `SELECT, INSERT` on `events`, `alerts`, `server_event_dlq`, `detection_scan_statuses`, `stream_generation_conflicts`, `quarantined_conflict_events`, `INSERT` on `scan_status_conflicts`, `SELECT, INSERT, UPDATE` on OT context/intelligence/risk tables, `USAGE, SELECT` on `server_event_dlq_id_seq`.
 
@@ -14,6 +14,7 @@
 - **Migration Ownership Note:** Current CI still applies `server/migrations/*.sql` as `root` before `GATE-07 Least-Privilege Identity Qualification`; `otsoc_migrator_role` object-ownership lifecycle is **NOT YET QUALIFIED**.
 
 ## 3. Qualification Results
+- **CI Run #120 (`52376216495`, commit `dee64bfde03c32cedcc6090cc3da961f1f73e0be`, `PostgreSQL 16-alpine`):** **PASS** (`GATE-07 Least-Privilege Identity Qualification` step 12 `success` with `GATE07_CI=true` and all 10 live PostgreSQL DSNs; full workflow `completed / success` — https://github.com/kevhim/OTSOC/actions/runs/52376216495).
 - Disposable PostgreSQL positive/negative privilege tests (`otsoc_api_login`, `otsoc_worker_login`): **PASS** (API `SELECT ingestion_inbox` allowed, `CREATE TABLE` & `SELECT server_event_dlq` denied; Worker `SELECT detection_scan_statuses` allowed, `CREATE TABLE` & `SELECT operator_identities` denied).
 - `TestVerifyDatabaseIdentity_DisabledAndNilPool`: **PASS**.
 
