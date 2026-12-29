@@ -152,7 +152,8 @@ jobs:
           test "$canary_owner" = "otsoc_canary_owner"
           test "$pub_priv" = "f"
           test "$seq_priv" = "f"
-          test "$mig_attrs" = "t,f,f,f,f,f,f"
+          # PostgreSQL boolean ::text conversion returns 'true'/'false'
+          test "$mig_attrs" = "true,false,false,false,false,false,false"
           psql -v ON_ERROR_STOP=1 "$ADMIN_URL" -c "DROP DATABASE IF EXISTS otsoc_upg_ci;"
 
       - name: GATE-07 Least-Privilege Identity Qualification
