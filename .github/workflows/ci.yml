@@ -144,12 +144,14 @@ jobs:
           } | psql -v ON_ERROR_STOP=1 "$UPG_MIG_URL"
           upg_non_mig=$(psql -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_roles r ON r.oid=c.relowner WHERE n.nspname='public' AND c.relkind IN ('r','p','i','S') AND c.relname NOT LIKE 'canary_unrelated_tbl%' AND r.rolname <> 'otsoc_migrator_role';" "$UPG_ADMIN_URL")
           canary_owner=$(psql -tAc "SELECT tableowner FROM pg_tables WHERE schemaname='public' AND tablename='canary_unrelated_tbl';" "$UPG_ADMIN_URL")
-          pub_priv=$(psql -tAc "SELECT has_table_privilege('PUBLIC', 'public.acl_probe_tbl', 'SELECT');" "$UPG_ADMIN_URL")
-          mig_attrs=$(psql -tAc "SELECT rolcanlogin::text || ',' || rolinherit::text || ',' || rolsuper::text || ',' || rolcreatedb::text || ',' || rolcreaterole::text || ',' || rolreplication::text || ',' || rolbypassrls::text FROM pg_roles WHERE rolname='otsoc_migrator_login';" "$ADMIN_URL")
-          echo "Upgrade non-migrator-owned=$upg_non_mig canary_owner=$canary_owner pub_priv=$pub_priv mig_attrs=$mig_attrs"
+          pub_priv=$(psql -v ON_ERROR_STOP=1 -tAc "SELECT has_table_privilege('public', 'public.acl_probe_tbl', 'SELECT');" "$UPG_ADMIN_URL")
+          seq_priv=$(psql -v ON_ERROR_STOP=1 -tAc "SELECT has_sequence_privilege('public', 'public.acl_probe_tbl_id_seq', 'USAGE, SELECT, UPDATE');" "$UPG_ADMIN_URL")
+          mig_attrs=$(psql -v ON_ERROR_STOP=1 -tAc "SELECT rolcanlogin::text || ',' || rolinherit::text || ',' || rolsuper::text || ',' || rolcreatedb::text || ',' || rolcreaterole::text || ',' || rolreplication::text || ',' || rolbypassrls::text FROM pg_roles WHERE rolname='otsoc_migrator_login';" "$ADMIN_URL")
+          echo "Upgrade non-migrator-owned=$upg_non_mig canary_owner=$canary_owner pub_priv=$pub_priv seq_priv=$seq_priv mig_attrs=$mig_attrs"
           test "$upg_non_mig" -eq 0
           test "$canary_owner" = "otsoc_canary_owner"
           test "$pub_priv" = "f"
+          test "$seq_priv" = "f"
           test "$mig_attrs" = "t,f,f,f,f,f,f"
           psql -v ON_ERROR_STOP=1 "$ADMIN_URL" -c "DROP DATABASE IF EXISTS otsoc_upg_ci;"
 
