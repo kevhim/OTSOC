@@ -45,9 +45,9 @@ After substantial work:
 
 ## Loop Prevention
 
-- One task per PR with "Done when" first.
-- Run tests locally before pushing.
-- Never push while CI is running.
-- Max 2 CI fix pushes, then stop and report.
-- Never weaken or skip a test to get a pass.
-- No new gates, sub-phases, tests, or evidence documents unless explicitly requested.
+- One task, one branch, one PR, with "Done when" written first.
+- Test locally before pushing. Never push while CI is running.
+- At most 2 fix pushes for a CI failure, then stop and report.
+- Never weaken or skip a test.
+- No new gates, sub-phases or evidence documents unless I ask.
+- Extra ideas go in a "later" list.
